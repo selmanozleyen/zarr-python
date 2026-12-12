@@ -23,6 +23,8 @@ so each axis is resolved once against its grid into a table:
   the first cell, and whether the row covers its chunk exactly once.
 - `IndexedSet` — an orthogonal `ArrayMap` axis: its coordinates grouped by
   chunk in CSR form, with the request positions they fill.
+- `IntervalSet` — an `ArrayMap` built from `Intervals`: the intervals split at
+  chunk boundaries, in O(intervals + pieces) rather than per index.
 - `JointSet` — one connected index-array component. Arrays sharing input
   axes are grouped together; independent components remain separate tables.
 
@@ -47,6 +49,7 @@ import numpy as np
 
 from zarr_indexing._affine import checked_affine
 from zarr_indexing.domain import IndexDomain
+from zarr_indexing.intervals import IntervalArrayMap, concat_ranges
 from zarr_indexing.output_map import ArrayMap, ConstantMap, DimensionMap, OutputIndexMap
 from zarr_indexing.transform import (
     IndexTransform,
@@ -375,10 +378,11 @@ class IndexedSet:
     """One output dimension read through an orthogonal `ArrayMap`, one row per chunk.
 
     The map's coordinates are grouped by chunk in CSR form: row ``i`` owns
-    ``index[pointer[i]:pointer[i + 1]]`` (the index-array values, in request
-    order) and ``positions[pointer[i]:pointer[i + 1]]`` (their positions along
-    the request axis, ascending). `local` gives the same values as chunk-local
-    storage coordinates. Columns are read-only NumPy arrays.
+    ``index[pointer[i]:pointer[i + 1]]`` (the index-array values) and
+    ``positions[pointer[i]:pointer[i + 1]]`` (their positions along the request
+    axis), paired entry by entry. The order of entries within a row is
+    unspecified. `local` gives the same values as chunk-local storage
+    coordinates. Columns are read-only NumPy arrays.
 
     Examples
     --------
@@ -390,8 +394,8 @@ class IndexedSet:
     >>> (axis,) = plan_chunks(transform, grids).partition().sets
     >>> axis.chunk.tolist(), axis.pointer.tolist()
     ([0, 2], [0, 2, 4])
-    >>> axis.local.tolist(), axis.positions.tolist()
-    ([1, 2, 1, 0], [1, 2, 0, 3])
+    >>> sorted(zip(axis.positions.tolist(), axis.local.tolist()))
+    [(0, 1), (1, 1), (2, 2), (3, 0)]
     """
 
     output_dimension: int
@@ -422,7 +426,7 @@ class IndexedSet:
     """Index-array values grouped by chunk."""
 
     positions: np.ndarray[Any, np.dtype[np.intp]]
-    """Positions along the request axis, grouped by chunk, ascending within a row."""
+    """Positions along the request axis, grouped by chunk like `index`."""
 
     def __post_init__(self) -> None:
         _own_columns(self, "chunk", "chunk_start", "chunk_extent", "pointer", "index", "positions")
@@ -456,6 +460,76 @@ class IndexedSet:
 
 
 @dataclass(frozen=True, slots=True)
+class IntervalSet:
+    """One output dimension read through `Intervals`, one row per chunk.
+
+    Each interval is split at chunk boundaries into pieces, grouped by chunk in
+    CSR form: row ``i`` owns pieces ``pointer[i]:pointer[i + 1]``, in request
+    order. Piece ``j`` is ``extent[j]`` consecutive chunk-local coordinates from
+    ``local_start[j]``, filling request positions from ``origin[j]``, counted
+    from the request axis's lower bound. No column has an entry per index.
+
+    Examples
+    --------
+    >>> from zarr_indexing import IndexTransform, Intervals, plan_chunks
+    >>> from zarr_indexing.grid import dimension_grids_from_chunks
+    >>> grids = dimension_grids_from_chunks((4,), shape=(10,))
+    >>> transform = IndexTransform.from_shape((10,)).oindex[Intervals(lo=[6, 1], hi=[9, 3])]
+    >>> (axis,) = plan_chunks(transform, grids).partition().sets
+    >>> axis.chunk.tolist(), axis.pointer.tolist()
+    ([0, 1, 2], [0, 1, 2, 3])
+    >>> axis.local_start.tolist(), axis.extent.tolist(), axis.origin.tolist()
+    ([1, 2, 0], [2, 2, 1], [3, 0, 2])
+    """
+
+    output_dimension: int
+    """The storage axis this table describes."""
+
+    input_dimension: int
+    """The request axis the intervals are laid along."""
+
+    chunk: np.ndarray[Any, np.dtype[np.intp]]
+    """Chunk index along the axis, one per row, ascending."""
+
+    chunk_start: np.ndarray[Any, np.dtype[np.intp]]
+    """Storage origin of each chunk."""
+
+    chunk_extent: np.ndarray[Any, np.dtype[np.intp]]
+    """Data extent of each chunk."""
+
+    pointer: np.ndarray[Any, np.dtype[np.intp]]
+    """CSR row pointer: row ``i`` owns pieces ``pointer[i]`` to ``pointer[i + 1]``."""
+
+    local_start: np.ndarray[Any, np.dtype[np.intp]]
+    """Chunk-local storage coordinate of each piece's first cell."""
+
+    extent: np.ndarray[Any, np.dtype[np.intp]]
+    """Cells in each piece."""
+
+    origin: np.ndarray[Any, np.dtype[np.intp]]
+    """Request position of each piece's first cell."""
+
+    def __post_init__(self) -> None:
+        _own_columns(
+            self,
+            "chunk",
+            "chunk_start",
+            "chunk_extent",
+            "pointer",
+            "local_start",
+            "extent",
+            "origin",
+        )
+
+    def __len__(self) -> int:
+        return int(self.chunk.size)
+
+    def run(self, row: int) -> slice:
+        """The slice of the piece columns a row owns."""
+        return slice(int(self.pointer[row]), int(self.pointer[row + 1]))
+
+
+@dataclass(frozen=True, slots=True)
 class JointSet:
     """One connected component of index arrays, grouped by the chunk each point lands in.
 
@@ -465,8 +539,8 @@ class JointSet:
     `output_dimensions`, and CSR range ``pointer[i]:pointer[i + 1]`` its
     points: `index` holds their index-array values per output dimension,
     `positions` their flat positions in this component's input block, and
-    `block_coordinates` those positions unravelled over the block. Columns are
-    read-only NumPy arrays.
+    `block_coordinates` those positions unravelled over the block. The order of
+    points within a row is unspecified. Columns are read-only NumPy arrays.
 
     Examples
     --------
@@ -478,8 +552,10 @@ class JointSet:
     ...     np.array([0, 6, 6, 1]), np.array([8, 0, 1, 8])
     ... ]
     >>> (joint,) = plan_chunks(transform, grids).partition().joint_sets
-    >>> joint.chunk.tolist(), joint.pointer.tolist(), joint.positions.tolist()
-    ([[0, 2], [2, 0]], [0, 2, 4], [0, 3, 1, 2])
+    >>> joint.chunk.tolist(), joint.pointer.tolist()
+    ([[0, 2], [2, 0]], [0, 2, 4])
+    >>> [sorted(joint.positions[joint.run(row)].tolist()) for row in range(len(joint))]
+    [[0, 3], [1, 2]]
     """
 
     output_dimensions: tuple[int, ...]
@@ -513,7 +589,7 @@ class JointSet:
     """Index-array values per point and output dimension, shape ``(points, k)``."""
 
     positions: np.ndarray[Any, np.dtype[np.intp]]
-    """Flat block position of each point, ascending within a row."""
+    """Flat block position of each point, grouped by row like `index`."""
 
     _block_coordinates: np.ndarray[Any, np.dtype[np.intp]] | None = field(
         default=None, init=False, repr=False, compare=False
@@ -635,6 +711,13 @@ def _strided_set(
     )
 
 
+def _check_extremes(dg: DimensionGridLike, low: int, high: int) -> None:
+    """Look up the extreme coordinates one at a time first: a grid's scalar error
+    names the offending coordinate, where the vectorized one reports a range."""
+    dg.index_to_chunk(low)
+    dg.index_to_chunk(high)
+
+
 def _indexed_set(out_dim: int, m: ArrayMap, dg: DimensionGridLike) -> IndexedSet:
     dependent = m.dependent_axis
     if dependent is None:
@@ -648,19 +731,14 @@ def _indexed_set(out_dim: int, m: ArrayMap, dg: DimensionGridLike) -> IndexedSet
     flat = m.index_array.reshape(-1)
     n = int(flat.size)
     storage = checked_affine(m.offset, m.stride, flat)
-    # Probe the extreme coordinates with the scalar lookup first: a grid's
-    # scalar error names the offending coordinate, where the vectorized one
-    # reports a range.
-    dg.index_to_chunk(int(storage.min()))
-    dg.index_to_chunk(int(storage.max()))
+    _check_extremes(dg, int(storage.min()), int(storage.max()))
     chunk_ids = dg.indices_to_chunks(storage)
-    # Already-sorted coordinates (the common case) need no sort.
-    if bool((chunk_ids[1:] >= chunk_ids[:-1]).all()):
+    positions = _group_by_key(chunk_ids)
+    if positions is None:
         positions = np.arange(n, dtype=np.intp)
         sorted_ids = chunk_ids
         index = flat
     else:
-        positions = np.argsort(chunk_ids, kind="stable")
         sorted_ids = chunk_ids[positions]
         index = flat[positions]
     boundaries = np.flatnonzero(sorted_ids[1:] != sorted_ids[:-1]) + 1
@@ -678,6 +756,72 @@ def _indexed_set(out_dim: int, m: ArrayMap, dg: DimensionGridLike) -> IndexedSet
         pointer=pointer,
         index=np.asarray(index, dtype=np.intp),
         positions=np.asarray(positions, dtype=np.intp),
+    )
+
+
+# Below this many keys per radix pass, one stable comparison sort is cheaper
+# than the passes' fixed overhead (about 1 us each).
+_RADIX_SORT_MIN_ITEMS_PER_PASS = 128
+
+
+def _group_by_key(
+    keys: np.ndarray[Any, np.dtype[np.intp]],
+) -> np.ndarray[Any, np.dtype[np.intp]] | None:
+    """An order that groups equal keys in ascending key order, or None if `keys` already do.
+
+    NumPy's stable sort is a linear-time radix sort for integers of at most 16
+    bits, so keys shifted to start at zero are sorted one 16-bit digit at a
+    time, least significant first: one pass per 16 bits of their range, at
+    most four. Small inputs take one stable comparison sort instead. Both
+    branches happen to keep input order within a group, but that order is
+    unspecified and callers must not rely on it.
+    """
+    if bool((keys[1:] >= keys[:-1]).all()):
+        return None
+    low = int(keys.min())
+    span = int(keys.max()) - low + 1
+    # ceil(bits / 16) passes; the range of int64 keys needs at most 64 bits.
+    n_passes = min(4, max(1, -((span - 1).bit_length() // -16)))
+    if keys.size < _RADIX_SORT_MIN_ITEMS_PER_PASS * n_passes:
+        return np.asarray(np.argsort(keys, kind="stable"), dtype=np.intp)
+    # A range above 2**63 wraps in int64, but the difference is exact modulo
+    # 2**64, so reading it as uint64 recovers the shifted keys.
+    shifted = (keys - low).view(np.uint64)
+    # `astype(np.uint16)` keeps the low 16 bits.
+    order = np.argsort(shifted.astype(np.uint16), kind="stable")
+    for shift in range(16, 16 * n_passes, 16):
+        digit = (shifted[order] >> np.uint64(shift)).astype(np.uint16)
+        order = order[np.argsort(digit, kind="stable")]
+    return np.asarray(order, dtype=np.intp)
+
+
+def _interval_set(out_dim: int, m: IntervalArrayMap, dg: DimensionGridLike) -> IntervalSet:
+    lengths = m.intervals.hi - m.intervals.lo
+    starts = checked_affine(m.offset, 1, m.intervals.lo)
+    stops = checked_affine(m.offset, 1, m.intervals.hi)
+    position = np.cumsum(lengths) - lengths
+    _check_extremes(dg, int(starts.min()), int((stops - 1).max()))
+    first = dg.indices_to_chunks(starts)
+    count = dg.indices_to_chunks(stops - 1) - first + 1
+    # One piece per (interval, chunk it crosses), in request order.
+    interval = np.repeat(np.arange(starts.size, dtype=np.intp), count)
+    unique, inverse = np.unique(concat_ranges(first, first + count), return_inverse=True)
+    unique_start, unique_extent = _chunk_bounds(dg, np.asarray(unique, dtype=np.intp))
+    c_start = unique_start[inverse]
+    lo = np.maximum(starts[interval], c_start)
+    hi = np.minimum(stops[interval], c_start + unique_extent[inverse])
+    order = np.argsort(inverse, kind="stable")
+    counts = np.bincount(inverse, minlength=unique.size)
+    return IntervalSet(
+        output_dimension=out_dim,
+        input_dimension=m.axis,
+        chunk=np.asarray(unique, dtype=np.intp),
+        chunk_start=unique_start,
+        chunk_extent=unique_extent,
+        pointer=np.concatenate([[0], np.cumsum(counts)]).astype(np.intp),
+        local_start=(lo - c_start)[order],
+        extent=(hi - lo)[order],
+        origin=(position[interval] + lo - starts[interval])[order],
     )
 
 
@@ -724,7 +868,8 @@ def _joint_set(
     chunk_ids = [dim_grids[d].indices_to_chunks(block.flat_storage[d]) for d in dims]
     n_points = int(chunk_ids[0].size)
     keys = _chunk_keys(chunk_ids)
-    positions = np.argsort(keys, kind="stable")
+    grouped = _group_by_key(keys)
+    positions = np.arange(n_points, dtype=np.intp) if grouped is None else grouped
     sorted_keys = keys[positions]
     boundaries = np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1
     pointer = np.concatenate([[0], boundaries, [n_points]]).astype(np.intp)
@@ -814,12 +959,38 @@ def _indexed_piece(axis: IndexedSet, row: int, rank: int, origin: int) -> _AxisP
     )
 
 
+def _interval_piece(axis: IntervalSet, row: int, rank: int, origin: int) -> _AxisPiece:
+    """One row of an interval table: a slice when the chunk holds one piece, else index arrays."""
+    run = axis.run(row)
+    k = axis.input_dimension
+    c_extent = int(axis.chunk_extent[row])
+    local, extent, position = axis.local_start[run], axis.extent[run], axis.origin[run]
+    count = int(extent.sum())
+    chunk_map: OutputIndexMap
+    cell_map: OutputIndexMap
+    if local.size == 1:
+        chunk_map = DimensionMap(input_dimension=k, offset=int(local[0]))
+        cell_map = DimensionMap(input_dimension=k, offset=origin + int(position[0]))
+        full = count == c_extent
+    else:
+        # Several pieces become index arrays, so coverage is "unknown" even when
+        # they tile the chunk, as for `IndexedSet` rows.
+        shape = (1,) * k + (count,) + (1,) * (rank - k - 1)
+        chunk_map = ArrayMap(index_array=concat_ranges(local, local + extent).reshape(shape))
+        cell_map = ArrayMap(
+            index_array=concat_ranges(position, position + extent).reshape(shape), offset=origin
+        )
+        full = False
+    chunk = int(axis.chunk[row])
+    return (chunk, int(axis.chunk_start[row]), c_extent, k, count, chunk_map, cell_map, full)
+
+
 @dataclass(frozen=True, slots=True)
 class GridPartition:
     """A plan in factored form: per-axis tables whose product is the chunk walk.
 
-    `sets` holds one `StridedSet` or `IndexedSet` per output dimension the
-    transform reads independently, in output-dimension order; `joint_sets`
+    `sets` holds one `StridedSet`, `IndexedSet` or `IntervalSet` per output
+    dimension the transform reads independently, in output-dimension order; `joint_sets`
     holds the connected index-array components. A projection is one row of each
     table, so the partition has ``prod(row_shape)`` rows, walked
     in row-major order over `row_shape` (the component tables after `sets`). Rows are materialized into
@@ -851,7 +1022,7 @@ class GridPartition:
     dimension_grids: tuple[DimensionGridLike, ...]
     """One grid per storage dimension."""
 
-    sets: tuple[StridedSet | IndexedSet, ...]
+    sets: tuple[StridedSet | IndexedSet | IntervalSet, ...]
     """Independent per-axis tables, in output-dimension order."""
 
     joint_sets: tuple[JointSet, ...]
@@ -887,13 +1058,17 @@ class GridPartition:
 
     # -- factorized assembly ------------------------------------------------
 
-    def _pieces(self, axis: StridedSet | IndexedSet, row: int) -> _AxisPiece:
+    def _pieces(self, axis: StridedSet | IndexedSet | IntervalSet, row: int) -> _AxisPiece:
         domain = self.transform.domain
         if isinstance(axis, StridedSet):
             origin = (
                 0 if axis.input_dimension is None else domain.inclusive_min[axis.input_dimension]
             )
             return _strided_piece(axis, row, origin)
+        if isinstance(axis, IntervalSet):
+            return _interval_piece(
+                axis, row, domain.ndim, domain.inclusive_min[axis.input_dimension]
+            )
         return _indexed_piece(axis, row, domain.ndim, domain.inclusive_min[axis.input_dimension])
 
     def _unbound(self) -> tuple[list[OutputIndexMap | None], bool]:
@@ -1155,12 +1330,15 @@ def _partition_transform(
             transform=transform, dimension_grids=grids, sets=(), joint_sets=(), row_shape=(0,)
         )
     correlated = transform.index_array_structure == "general"
-    sets: list[StridedSet | IndexedSet] = []
+    sets: list[StridedSet | IndexedSet | IntervalSet] = []
     for out_dim, m in enumerate(transform.output):
         if isinstance(m, ArrayMap):
             if correlated:
                 continue
-            sets.append(_indexed_set(out_dim, m, grids[out_dim]))
+            if isinstance(m, IntervalArrayMap) and m.stride == 1:
+                sets.append(_interval_set(out_dim, m, grids[out_dim]))
+            else:
+                sets.append(_indexed_set(out_dim, m, grids[out_dim]))
         else:
             sets.append(_strided_set(transform, out_dim, m, grids[out_dim]))
     joint_sets = _component_joint_sets(transform, grids) if correlated else ()
