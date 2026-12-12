@@ -550,9 +550,13 @@ class CodecPipeline:
                 order=spec.order,
             )
             complete = all(a == 0 for a in lo) and hi == spec.shape
-            (result,) = await self.read(
+            results = await self.read(
                 [(byte_getter, spec, box, (slice(None),) * len(box), complete)], block
             )
+            # ponytail: a pipeline written before #3828 (zarrs-python today) returns None;
+            # counted as present, as eager reads do. read_missing_chunks=False then cannot
+            # see a missing chunk; it can once that pipeline returns results.
+            result: GetResult = results[0] if results else {"status": "present"}
             values = block.as_numpy_array()
             shift = tuple(-a for a in lo)
             for transform, out in reads:
