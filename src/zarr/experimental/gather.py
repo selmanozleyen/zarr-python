@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from zarr.core.array import Array, _get_chunk_spec
+from zarr.abc.codec import GatherRead
+from zarr.core.array import Array, AsyncArray, _get_chunk_spec
 from zarr.core.buffer import default_buffer_prototype
 from zarr.core.config import config as zarr_config
 from zarr.core.sync import sync
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
 
     import numpy.typing as npt
     from zarr_indexing import IndexTransform, LazyArray
+
+    from zarr.abc.codec import CodecPipeline
 
 __all__ = ["gather", "gather_async"]
 
@@ -46,43 +49,56 @@ async def gather_async(views: Sequence[LazyArray]) -> list[npt.NDArray[Any]]:
             "zarr.config.set({'experimental_lazy_indexing': True}) or "
             "ZARR_EXPERIMENTAL_LAZY_INDEXING=True"
         )
+    from zarr_indexing import plan_chunks
+    from zarr_indexing.grid import dimension_grids_from_chunks
+
     outs = [np.empty(view.shape, dtype=np.dtype(view.dtype)) for view in views]
-    scattered: list[tuple[npt.NDArray[Any], tuple[Any, ...], npt.NDArray[Any]]] = []
-    arrays: dict[int, tuple[Array[Any], _Reads]] = {}
+    arrays: dict[int, tuple[AsyncArray[Any], list[GatherRead]]] = {}
     for view, out in zip(views, outs, strict=True):
         array = view.array
         if not isinstance(array, Array):
             raise TypeError(f"gather reads views of zarr arrays, got one of {type(array).__name__}")
         if out.size == 0:
             continue
-        _, reads = arrays.setdefault(id(array.async_array), (array, {}))
-        for part in view.with_parts_per_axis(array.write_chunk_sizes).parts():
+        grids = dimension_grids_from_chunks(array.write_chunk_sizes, array.shape)
+        partition = plan_chunks(view.transform, grids).partition()
+        source = array.async_array
+        arrays.setdefault(id(source), (source, []))[1].append(GatherRead(view, partition, out))
+    for source, reads in arrays.values():
+        await source.codec_pipeline.read_gather(source, reads)
+    return outs
+
+
+async def _read_lowered(pipeline: CodecPipeline, source: AsyncArray[Any], reads: Sequence[GatherRead]) -> None:
+    """`CodecPipeline.read_gather`'s default: one request per stored chunk, with every read it serves."""
+    chunks: _Reads = {}
+    scattered: list[tuple[npt.NDArray[Any], tuple[Any, ...], npt.NDArray[Any]]] = []
+    for read in reads:
+        out = read.out
+        for part in read.view.with_parts_per_axis(source.write_chunk_sizes).parts():
             selection = part.out_selection
             if all(isinstance(s, slice) for s in selection):
                 destination = out if len(selection) == 0 else out[selection]
             else:
                 destination = np.empty(part.view.shape, dtype=out.dtype)
                 scattered.append((out, selection, destination))
-            reads.setdefault(part.base_coords, []).append(
+            chunks.setdefault(part.base_coords, []).append(
                 (part.projection.chunk_transform, destination)
             )
-    for array, reads in arrays.values():
-        await _read(array, reads)
+    await _read(pipeline, source, chunks)
     for out, selection, values in scattered:
         out[selection] = values
-    return outs
 
 
-async def _read(array: Array[Any], reads: _Reads) -> None:
-    """Send one array's reads to its codec pipeline, one request per stored chunk."""
-    source = array.async_array
+async def _read(pipeline: CodecPipeline, source: AsyncArray[Any], reads: _Reads) -> None:
+    """Send one array's per-chunk reads to the pipeline's per-chunk path."""
     metadata = source.metadata
     config = source.config
     if metadata.zarr_format == 2:
         config = replace(config, order=metadata.order)
     prototype = default_buffer_prototype()
     coords = list(reads)
-    results = await source.codec_pipeline.read_gather(
+    results = await pipeline._read_gather_chunks(
         [
             (
                 source.store_path / metadata.encode_chunk_key(chunk),

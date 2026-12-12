@@ -99,14 +99,14 @@ def test_reads_each_chunk_once(shards: tuple[int, ...] | None) -> None:
 def test_pipeline_gets_each_chunk_once_with_all_its_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     arr = make_array()
     calls: list[list[Any]] = []
-    real = CodecPipeline.read_gather
+    real = CodecPipeline._read_gather_chunks
 
     async def spy(self: CodecPipeline, requests: Any) -> Any:
         requests = list(requests)
         calls.append(requests)
         return await real(self, requests)
 
-    monkeypatch.setattr(CodecPipeline, "read_gather", spy)
+    monkeypatch.setattr(CodecPipeline, "_read_gather_chunks", spy)
     gather([arr.lazy[0:4, 0:8], arr.lazy[2:4, 4:8]])
     (requests,) = calls
     keys = [str(byte_getter) for byte_getter, _, _ in requests]
@@ -158,3 +158,29 @@ def test_fused_pipeline(shards: tuple[int, ...] | None) -> None:
         got = gather([arr.lazy[2:10, 1:9], arr.lazy.vindex[[0, 16], [12, 3]]])
     assert_array_equal(got[0], DATA[2:10, 1:9])
     assert_array_equal(got[1], DATA[[0, 16], [12, 3]])
+
+
+def test_intervals_reach_the_hook_as_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    import zarr_indexing.intervals
+    from zarr_indexing import Intervals, IntervalSet
+
+    arr = zarr.create_array({}, shape=(64, 3), chunks=(4, 3), shards=(16, 3), dtype="int32")
+    arr[:] = np.arange(192).reshape(64, 3)
+    lo, hi = np.array([30, 2, 17, 50]), np.array([34, 9, 19, 63])
+    seen: list[Any] = []
+    real = CodecPipeline.read_gather
+
+    async def spy(self: CodecPipeline, array: Any, reads: Any) -> None:
+        seen.extend(read.partition.sets for read in reads)
+        # Nothing may list the selection per element, here or in the default's lowering
+        # of the planner's tables (a chunk with several runs lists its own pieces).
+        monkeypatch.setattr(zarr_indexing.intervals.Intervals, "indices", None)
+        await real(self, array, reads)
+
+    monkeypatch.setattr(CodecPipeline, "read_gather", spy)
+    (got,) = gather([arr.lazy.oindex[Intervals(lo, hi), :]])
+    assert_array_equal(got, arr[np.r_[30:34, 2:9, 17:19, 50:63]])
+    ((rows, cols),) = seen
+    assert isinstance(rows, IntervalSet)
+    assert rows.extent.sum() == (hi - lo).sum()
+    assert len(rows.extent) < (hi - lo).sum()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeGuard, runtime_checkable
 
 from typing_extensions import ReadOnly, TypedDict
@@ -16,17 +17,19 @@ if TYPE_CHECKING:
     from typing import Self
 
     import numpy.typing as npt
-    from zarr_indexing import IndexTransform
+    from zarr_indexing import GridPartition, IndexTransform, LazyArray
 
     from zarr.abc.store import ByteGetter, ByteSetter, Store
     from zarr.core.array_spec import ArraySpec
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar, ZDType
     from zarr.core.indexing import SelectorTuple
     from zarr.core.metadata import ArrayMetadata
+    from zarr.core.array import AsyncArray
     from zarr.core.metadata.v3 import ChunkGridMetadata
 
 __all__ = [
     "ArrayArrayCodec",
+    "GatherRead",
     "ArrayBytesCodec",
     "ArrayBytesCodecPartialDecodeMixin",
     "ArrayBytesCodecPartialEncodeMixin",
@@ -315,6 +318,20 @@ class ArrayBytesCodecPartialEncodeMixin:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class GatherRead:
+    """One lazy view in a [`read_gather`][zarr.abc.codec.CodecPipeline.read_gather] call. Experimental.
+
+    `partition` is the view's plan on the array's storage grid (chunks, or whole
+    shards), in zarr-indexing's factored form: `partition.sets` holds one table per
+    axis and is never expanded per element. Fill `out`, the view's result, C-ordered.
+    """
+
+    view: LazyArray
+    partition: GridPartition
+    out: npt.NDArray[Any]
+
+
 class CodecPipeline:
     """Base class for implementing CodecPipeline.
     A CodecPipeline implements the read and write paths for chunk data.
@@ -487,27 +504,36 @@ class CodecPipeline:
         """
         ...
 
-    async def read_gather(
+    async def read_gather(self, array: AsyncArray[Any], reads: Sequence[GatherRead]) -> None:
+        """Fill the `out` of every read of one array, each stored chunk read once. Experimental.
+
+        [`zarr.experimental.gather`][] calls this once per array, with every view of that
+        array in the call. Each [`GatherRead`][zarr.abc.codec.GatherRead] carries the
+        view's plan on the storage grid as zarr-indexing's `GridPartition`: one table
+        per axis (`StridedSet`, `IndexedSet`, `IntervalSet`), so a selection of runs
+        arrives as runs and nothing is listed per element.
+
+        A pipeline that can read those tables overrides this, and passes the reads it
+        does not serve to `super().read_gather`. This default lowers each plan to one
+        request per stored chunk, with every read that chunk serves, and reads them
+        with the per-chunk path below.
+        """
+        from zarr.experimental.gather import _read_lowered
+
+        await _read_lowered(self, array, reads)
+
+    async def _read_gather_chunks(
         self,
         requests: Iterable[
             tuple[ByteGetter, ArraySpec, Sequence[tuple[IndexTransform, npt.NDArray[Any]]]]
         ],
     ) -> tuple[GetResult, ...]:
-        """Read each chunk once and fill every destination it serves. Experimental.
+        """The default's per-chunk read: each chunk once, filling every destination it serves.
 
-        Used by [`zarr.experimental.gather`][]. Each request names one stored chunk
-        and the reads it serves: a chunk-local `zarr_indexing.IndexTransform` and a
-        writable system-memory array of that transform's domain shape to fill.
-
-        This default reads the bounding box of a chunk's reads with `read`, so a
-        sharded chunk decodes only the inner chunks inside it, then fills each
-        destination from that block. A pipeline that can read the plan directly
-        overrides it.
-
-        Returns
-        -------
-        tuple[GetResult, ...]
-            One result per request.
+        Each request names one stored chunk and its reads: a chunk-local
+        `zarr_indexing.IndexTransform` and a writable array of that transform's domain
+        shape. Reads the bounding box of a chunk's reads with `read`, so a sharded chunk
+        decodes only the inner chunks inside it, then fills each destination from it.
         """
         from zarr_indexing import ReadContext, numpy_reader
 
