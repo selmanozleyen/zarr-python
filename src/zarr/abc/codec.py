@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, runtime_checkable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeGuard, runtime_checkable
 
 from typing_extensions import ReadOnly, TypedDict
 
@@ -12,10 +13,14 @@ from zarr.core.common import NamedConfig, concurrent_map
 from zarr.core.config import config
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
     from typing import Self
 
+    import numpy.typing as npt
+    from zarr_indexing import GridPartition, IndexTransform, LazyArray
+
     from zarr.abc.store import ByteGetter, ByteSetter, Store
+    from zarr.core.array import AsyncArray
     from zarr.core.array_spec import ArraySpec
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar, ZDType
     from zarr.core.indexing import SelectorTuple
@@ -32,6 +37,7 @@ __all__ = [
     "CodecInput",
     "CodecOutput",
     "CodecPipeline",
+    "GatherRead",
     "GetResult",
     "SupportsSyncCodec",
 ]
@@ -312,6 +318,20 @@ class ArrayBytesCodecPartialEncodeMixin:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class GatherRead:
+    """One lazy view in a [`read_gather`][zarr.abc.codec.CodecPipeline.read_gather] call. Experimental.
+
+    `partition` is the view's plan on the array's storage grid (chunks, or whole
+    shards), in zarr-indexing's factored form: `partition.sets` holds one table per
+    axis and is never expanded per element. Fill `out`, the view's result, C-ordered.
+    """
+
+    view: LazyArray
+    partition: GridPartition
+    out: npt.NDArray[Any]
+
+
 class CodecPipeline:
     """Base class for implementing CodecPipeline.
     A CodecPipeline implements the read and write paths for chunk data.
@@ -484,6 +504,69 @@ class CodecPipeline:
         """
         ...
 
+    async def read_gather(self, array: AsyncArray[Any], reads: Sequence[GatherRead]) -> None:
+        """Fill the `out` of every read of one array, each stored chunk read once. Experimental.
+
+        [`zarr.experimental.gather`][] calls this once per array, with every view of that
+        array in the call. Each [`GatherRead`][zarr.abc.codec.GatherRead] carries the
+        view's plan on the storage grid as zarr-indexing's `GridPartition`: one table
+        per axis (`StridedSet`, `IndexedSet`, `IntervalSet`), so a selection of runs
+        arrives as runs and nothing is listed per element.
+
+        A pipeline that can read those tables overrides this, and passes the reads it
+        does not serve to `super().read_gather`. This default lowers each plan to one
+        request per stored chunk, with every read that chunk serves, and reads them
+        with the per-chunk path below.
+        """
+        from zarr.experimental.gather import _read_lowered
+
+        await _read_lowered(self, array, reads)
+
+    async def _read_gather_chunks(
+        self,
+        requests: Iterable[
+            tuple[ByteGetter, ArraySpec, Sequence[tuple[IndexTransform, npt.NDArray[Any]]]]
+        ],
+    ) -> tuple[GetResult, ...]:
+        """The default's per-chunk read: each chunk once, filling every destination it serves.
+
+        Each request names one stored chunk and its reads: a chunk-local
+        `zarr_indexing.IndexTransform` and a writable array of that transform's domain
+        shape. Reads the bounding box of a chunk's reads with `read`, so a sharded chunk
+        decodes only the inner chunks inside it, then fills each destination from it.
+        """
+        from zarr_indexing import ReadContext, numpy_reader
+
+        async def read_chunk(
+            byte_getter: ByteGetter,
+            spec: ArraySpec,
+            reads: Sequence[tuple[IndexTransform, npt.NDArray[Any]]],
+        ) -> GetResult:
+            lo, hi = _chunk_hull([transform for transform, _ in reads])
+            box = tuple(slice(a, b) for a, b in zip(lo, hi, strict=True))
+            block = spec.prototype.nd_buffer.empty(
+                shape=tuple(b - a for a, b in zip(lo, hi, strict=True)),
+                dtype=spec.dtype.to_native_dtype(),
+                order=spec.order,
+            )
+            complete = all(a == 0 for a in lo) and hi == spec.shape
+            results = await self.read(
+                [(byte_getter, spec, box, (slice(None),) * len(box), complete)], block
+            )
+            # ponytail: a pipeline written before #3828 (zarrs-python today) returns None;
+            # counted as present, as eager reads do. read_missing_chunks=False then cannot
+            # see a missing chunk; it can once that pipeline returns results.
+            result: GetResult = results[0] if results else {"status": "present"}
+            values = block.as_numpy_array()
+            shift = tuple(-a for a in lo)
+            for transform, out in reads:
+                numpy_reader.read_into(values, ReadContext(transform.translate(shift)), out)
+            return result
+
+        return tuple(
+            await concurrent_map(list(requests), read_chunk, config.get("async.concurrency"))
+        )
+
     @abstractmethod
     async def write(
         self,
@@ -528,3 +611,34 @@ def _noop_for_none[CI: CodecInput, CO: CodecOutput](
         return await func(chunk, chunk_spec)
 
     return wrap
+
+
+def _chunk_hull(
+    transforms: Sequence[IndexTransform],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """The smallest box, `[lo, hi)` per axis, holding every coordinate the transforms read."""
+    from zarr_indexing import ConstantMap, DimensionMap
+
+    hull: list[tuple[int, int]] | None = None
+    for transform in transforms:
+        domain = transform.domain
+        box: list[tuple[int, int]] = []
+        for m in transform.output:
+            if isinstance(m, ConstantMap):
+                box.append((m.offset, m.offset + 1))
+            elif isinstance(m, DimensionMap):
+                d = m.input_dimension
+                first = m.offset + m.stride * domain.inclusive_min[d]
+                last = m.offset + m.stride * (domain.exclusive_max[d] - 1)
+                box.append((min(first, last), max(first, last) + 1))
+            else:
+                coordinates = m.offset + m.stride * m.index_array
+                box.append((int(coordinates.min()), int(coordinates.max()) + 1))
+        hull = (
+            box
+            if hull is None
+            else [(min(a, c), max(b, d)) for (a, b), (c, d) in zip(hull, box, strict=True)]
+        )
+    if hull is None:
+        raise ValueError("a chunk request needs at least one read")
+    return tuple(a for a, _ in hull), tuple(b for _, b in hull)
