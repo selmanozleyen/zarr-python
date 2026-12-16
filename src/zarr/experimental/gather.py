@@ -27,7 +27,9 @@ __all__ = ["gather", "gather_async"]
 type _Reads = dict[tuple[int, ...], list[tuple[IndexTransform, npt.NDArray[Any]]]]
 
 
-def gather(views: Sequence[LazyArray]) -> list[npt.NDArray[Any]]:
+def gather(
+    views: Sequence[LazyArray], *, out: Sequence[npt.NDArray[Any]] | None = None
+) -> list[npt.NDArray[Any]]:
     """Read lazy views of zarr arrays together, one result per view.
 
     Each view is planned on its array's storage grid, and every stored chunk is
@@ -36,12 +38,38 @@ def gather(views: Sequence[LazyArray]) -> list[npt.NDArray[Any]]:
     [`read_gather`][zarr.abc.codec.CodecPipeline.read_gather] call. Each result
     equals `view.result()`.
 
+    `out` gives a destination for each view, in the same order: a writable NumPy
+    array of the view's shape, which can be a region of a larger one, such as one
+    batch buffer shared by several arrays. Values are converted to its dtype as by
+    assignment. A destination of the view's dtype that is C-contiguous lets a
+    pipeline decode straight into it. Without `out`, new arrays are returned.
+
     Experimental: needs `zarr.config.set({"experimental_lazy_indexing": True})`.
+
+    Examples
+    --------
+    Rows of a CSR matrix stored as `data`, `indices` and `indptr`, read as runs into
+    one preallocated batch, with no per-element index:
+
+    ```python
+    from zarr_indexing import Intervals
+
+    lo, hi = indptr[rows], indptr[rows + 1]
+    nnz = int((hi - lo).sum())
+    batch_data, batch_indices = np.empty(nnz, data.dtype), np.empty(nnz, indices.dtype)
+    runs = Intervals(lo, hi)
+    gather(
+        [data.lazy.oindex[runs], indices.lazy.oindex[runs], X.lazy.oindex[Intervals(rows, rows + 1), :]],
+        out=[batch_data, batch_indices, batch_x],
+    )
+    ```
     """
-    return sync(gather_async(views))
+    return sync(gather_async(views, out=out))
 
 
-async def gather_async(views: Sequence[LazyArray]) -> list[npt.NDArray[Any]]:
+async def gather_async(
+    views: Sequence[LazyArray], *, out: Sequence[npt.NDArray[Any]] | None = None
+) -> list[npt.NDArray[Any]]:
     """The asynchronous form of [`gather`][zarr.experimental.gather.gather]."""
     if not zarr_config.get("experimental_lazy_indexing"):
         raise LazyIndexingDisabledError(
@@ -52,18 +80,36 @@ async def gather_async(views: Sequence[LazyArray]) -> list[npt.NDArray[Any]]:
     from zarr_indexing import plan_chunks
     from zarr_indexing.grid import dimension_grids_from_chunks
 
-    outs = [np.empty(view.shape, dtype=np.dtype(view.dtype)) for view in views]
+    if out is None:
+        outs = [np.empty(view.shape, dtype=np.dtype(view.dtype)) for view in views]
+    else:
+        outs = list(out)
+        if len(outs) != len(views):
+            raise ValueError(f"out has {len(outs)} destinations for {len(views)} views")
+        for position, (view, destination) in enumerate(zip(views, outs, strict=True)):
+            if not isinstance(destination, np.ndarray):
+                raise TypeError(
+                    f"destination {position} is a {type(destination).__name__}, not a NumPy array"
+                )
+            if destination.shape != tuple(view.shape):
+                raise ValueError(
+                    f"destination {position} has shape {destination.shape}, not {tuple(view.shape)}"
+                )
+            if not destination.flags.writeable:
+                raise ValueError(f"destination {position} is read-only")
     arrays: dict[int, tuple[AsyncArray[Any], list[GatherRead]]] = {}
-    for view, out in zip(views, outs, strict=True):
+    for view, destination in zip(views, outs, strict=True):
         array = view.array
         if not isinstance(array, Array):
             raise TypeError(f"gather reads views of zarr arrays, got one of {type(array).__name__}")
-        if out.size == 0:
+        if destination.size == 0:
             continue
         grids = dimension_grids_from_chunks(array.write_chunk_sizes, array.shape)
         partition = plan_chunks(view.transform, grids).partition()
         source = array.async_array
-        arrays.setdefault(id(source), (source, []))[1].append(GatherRead(view, partition, out))
+        arrays.setdefault(id(source), (source, []))[1].append(
+            GatherRead(view, partition, destination)
+        )
     for source, reads in arrays.values():
         await source.codec_pipeline.read_gather(source, reads)
     return outs

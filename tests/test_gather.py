@@ -186,3 +186,65 @@ def test_intervals_reach_the_hook_as_runs(monkeypatch: pytest.MonkeyPatch) -> No
     assert isinstance(rows, IntervalSet)
     assert rows.extent.sum() == (hi - lo).sum()
     assert len(rows.extent) < (hi - lo).sum()
+
+
+def test_out_fills_regions_of_one_batch_buffer() -> None:
+    """Destinations can be regions of one larger buffer, as a data loader's batch is.
+
+    The CSR case: `data` and `indices` read as runs of nonzeros, and a dense array read
+    as runs of rows, each into its own part of preallocated buffers.
+    """
+    # Intervals ships in the next zarr-indexing release; mypy checks the released one.
+    from zarr_indexing import Intervals  # type: ignore[attr-defined,unused-ignore]
+
+    rng = np.random.default_rng()
+    nnz_per_row = rng.integers(0, 5, size=40)
+    indptr = np.concatenate([[0], np.cumsum(nnz_per_row)])
+    values = rng.random(int(indptr[-1])).astype("float32")
+    data = zarr.create_array({}, shape=values.shape, chunks=(8,), shards=(32,), dtype="float32")
+    data[:] = values
+    x = zarr.create_array({}, shape=(40, 6), chunks=(4, 6), dtype="int32")
+    x[:] = np.arange(240, dtype="int32").reshape(40, 6)
+
+    rows = np.sort(rng.choice(40, size=12, replace=False))
+    lo, hi = indptr[rows], indptr[rows + 1]
+    nnz = int((hi - lo).sum())
+    batch = np.full(nnz + 5, -1, dtype="float32")
+    dense = np.full((len(rows) + 2, 6), -1, dtype="int32")
+    result = gather(
+        [data.lazy.oindex[Intervals(lo, hi)], x.lazy.oindex[Intervals(rows, rows + 1), :]],
+        out=[batch[2 : 2 + nnz], dense[1 : 1 + len(rows)]],
+    )
+
+    assert_array_equal(
+        batch[2 : 2 + nnz], np.concatenate([values[a:b] for a, b in zip(lo, hi, strict=True)])
+    )
+    assert_array_equal(dense[1 : 1 + len(rows)], np.asarray(x[:])[rows])
+    assert (batch[:2] == -1).all(), "wrote outside its region"
+    assert (batch[2 + nnz :] == -1).all(), "wrote outside its region"
+    assert (dense[0] == -1).all(), "wrote outside its region"
+    assert (dense[-1] == -1).all(), "wrote outside its region"
+    assert result[0].base is batch, "returns the destinations given"
+    assert result[1].base is dense, "returns the destinations given"
+
+
+def test_out_converts_to_the_destination_dtype() -> None:
+    arr = make_array()
+    destination = np.empty((3, 13), dtype="float64")
+    gather([arr.lazy[2:5]], out=[destination])
+    assert_array_equal(destination, DATA[2:5].astype("float64"))
+
+
+@pytest.mark.parametrize(
+    ("bad", "error", "match"),
+    [
+        (lambda: [np.empty((2, 13), "int32")], ValueError, "has shape"),
+        (list, ValueError, "0 destinations for 1 views"),
+        (lambda: [[0] * 3], TypeError, "not a NumPy array"),
+        (lambda: [np.broadcast_to(np.zeros(13, "int32"), (3, 13))], ValueError, "read-only"),
+    ],
+)
+def test_out_is_checked_before_reading(bad: Any, error: type[Exception], match: str) -> None:
+    arr = make_array()
+    with pytest.raises(error, match=match):
+        gather([arr.lazy[2:5]], out=bad())
