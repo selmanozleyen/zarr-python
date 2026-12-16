@@ -99,7 +99,8 @@ is unchanged. Lazy indexing is backed by
 [`zarr-indexing`](https://zarr.readthedocs.io/projects/zarr-indexing/) and is off by default:
 
 ```bash
-pip install "zarr[lazy]"
+# From a checkout until the indexing changes are released
+uv sync --extra lazy
 export ZARR_EXPERIMENTAL_LAZY_INDEXING=True  # or zarr.config.set({"experimental_lazy_indexing": True})
 ```
 
@@ -123,7 +124,7 @@ Views follow zarr-indexing's selection rules, which differ from eager indexing:
 - `.vindex` applies scalar indices first, so `lazy.vindex[0, ..., [1, 2]]` on shape `(2, 3, 4)` has shape `(3, 2)`, not NumPy's `(2, 3)`.
 - Sharded arrays group reads by shard. Widely spaced selections may read intervening inner chunks. On synchronous views use `view.with_parts_per_axis(arr.read_chunk_sizes)` to partition by inner chunk instead.
 - A view does not follow a later `resize`; take a new one.
-- On versions of zarr-indexing with label support, the view inherits Zarr v3 dimension names.
+- The view inherits Zarr v3 dimension names.
 
 ## `CacheStore`
 

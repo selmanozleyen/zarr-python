@@ -22,32 +22,8 @@ if TYPE_CHECKING:
     from zarr.types import AnyArray
 
 
-@dataclass(frozen=True, slots=True)
-class _ChunkedSource:
-    """Expose compact storage chunks to zarr-indexing 0.3's public constructor."""
-
-    array: AnyArray
-    chunks: tuple[int, ...] | tuple[tuple[int, ...], ...]
-
-    @property
-    def shape(self) -> tuple[int, ...]:
-        return self.array.shape
-
-    @property
-    def dtype(self) -> np.dtype[Any]:
-        return self.array.dtype
-
-    def __getitem__(self, key: Any) -> Any:
-        return self.array[key]
-
-    def __setitem__(self, key: Any, value: Any) -> None:
-        self.array[key] = value
-
-
 def _source_array(view: LazyArray) -> AnyArray:
     source = view.array
-    if isinstance(source, _ChunkedSource):
-        return source.array
     if not isinstance(source, Array):
         raise TypeError("Expected a lazy view of a Zarr array")
     return source
@@ -89,12 +65,10 @@ class AsyncLazyArray:
 
     @property
     def dim_names(self) -> tuple[str | None, ...] | None:
-        return getattr(self._view, "dim_names", None)
+        return self._view.dim_names
 
     def select_by_name(self, region: Mapping[str, int | slice | npt.ArrayLike]) -> AsyncLazyArray:
-        """Select by dimension name when supported by zarr-indexing."""
-        if not hasattr(self._view, "select_by_name"):
-            raise NotImplementedError("This version of zarr-indexing lacks dimension labels")
+        """Select by dimension name."""
         return AsyncLazyArray(self._view.select_by_name(region))
 
     def __getitem__(self, key: Any) -> AsyncLazyArray:
