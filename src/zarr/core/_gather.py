@@ -1,0 +1,149 @@
+"""Default codec pipeline execution for experimental batched reads."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from zarr.abc.codec import ArrayBytesCodec, BaseCodec
+from zarr.codecs.bytes import BytesCodec
+from zarr.codecs.sharding import ShardingCodec
+from zarr.core.array import _get_chunk_spec
+from zarr.core.buffer import default_buffer_prototype
+from zarr.core.chunk_utils import fill_value_or_default
+from zarr.core.codec_pipeline import AsyncChunkTransform, BatchedCodecPipeline, FusedCodecPipeline
+from zarr.core.common import concurrent_foreach
+from zarr.errors import ChunkNotFoundError
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import numpy.typing as npt
+    from zarr_indexing.iteration import ChunkRead
+
+    from zarr.abc.codec import CodecPipeline
+    from zarr.core.array import AsyncArray
+    from zarr.core.array_spec import ArraySpec
+    from zarr.core.buffer import NDBuffer
+    from zarr.experimental.gather import _Read
+
+
+type _Destination = tuple[ChunkRead, npt.NDArray[Any]]
+
+
+def _decoder(pipeline: CodecPipeline) -> ArrayBytesCodec | AsyncChunkTransform | None:
+    """Use single-chunk decoding only when it preserves pipeline and codec overrides."""
+    if type(pipeline) is BatchedCodecPipeline or type(pipeline) is FusedCodecPipeline:
+        if pipeline.supports_partial_decode:
+            return pipeline.array_bytes_codec
+        if all(type(c).decode is BaseCodec.decode for c in pipeline):
+            return AsyncChunkTransform(codecs=tuple(pipeline))
+    return None
+
+
+def _place(
+    block: NDBuffer | None,
+    targets: list[_Destination],
+    spec: ArraySpec,
+    box: tuple[slice, ...] | None = None,
+) -> None:
+    """Place a whole or partially decoded chunk into each requesting view."""
+    values = None if block is None else block.as_numpy_array()
+    for piece, dest in targets:
+        if values is None:
+            shape = tuple(s.stop - s.start for s in piece.crop)
+            fill = np.full((), fill_value_or_default(spec), dtype=spec.dtype.to_native_dtype())
+            part = np.broadcast_to(fill, shape)
+        elif box is None:
+            part = values[piece.crop]
+        elif box == piece.crop:
+            part = values
+        else:
+            region = tuple(
+                slice(s.start - x.start, s.stop - x.start)
+                for s, x in zip(piece.crop, box, strict=True)
+            )
+            part = values[region]
+        piece.place(part, dest)
+
+
+async def _read_array(
+    pipeline: CodecPipeline, source: AsyncArray[Any], reads: Sequence[_Read], limit: int
+) -> None:
+    from zarr_indexing import dimension_grids_from_chunks, plan_chunks
+    from zarr_indexing.iteration import iter_chunk_reads
+
+    decoder = _decoder(pipeline)
+    # ChunkPlan is lazy. Materialize only the partition that will be decoded.
+    grids = (
+        dimension_grids_from_chunks(decoder.chunk_shape, source.shape)
+        if type(decoder) is ShardingCodec
+        else None
+    )
+
+    metadata = source.metadata
+    config = source.config
+    if metadata.zarr_format == 2:
+        config = replace(config, order=metadata.order)
+    prototype = default_buffer_prototype()
+    grid = source._chunk_grid
+    chunks: dict[tuple[int, ...], dict[tuple[int, ...], list[_Destination]]] = {}
+    for read in reads:
+        plan = read.plan if grids is None else plan_chunks(read.plan.transform, grids)
+        for piece in iter_chunk_reads(plan.partition()):
+            if type(decoder) is ShardingCodec:
+                coords, inner = decoder._shard_coords(piece.chunk_coords, grid)
+            else:
+                coords, inner = piece.chunk_coords, ()
+            chunks.setdefault(coords, {}).setdefault(inner, []).append((piece, read.out))
+
+    async def read_chunk(coords: tuple[int, ...]) -> None:
+        groups = chunks[coords]
+        key = metadata.encode_chunk_key(coords)
+        spec = _get_chunk_spec(metadata, grid, coords, config, prototype)
+        getter = source.store_path / key
+
+        def check_missing() -> None:
+            if not config.read_missing_chunks:
+                raise ChunkNotFoundError(f"Chunk {key} not found in store '{source.store_path}'")
+
+        if type(decoder) is ShardingCodec:
+            blocks = await decoder._decode_chunks(getter, spec, set(groups))
+            if blocks is None:
+                check_missing()
+            for inner, targets in groups.items():
+                # Missing inner chunks of a present shard always fill.
+                _place(None if blocks is None else blocks[inner], targets, spec)
+            return
+        requests = groups[()]
+        box = requests[0][0].crop
+        if len(requests) > 1:
+            box = tuple(
+                slice(
+                    min(p.crop[d].start for p, _ in requests),
+                    max(p.crop[d].stop for p, _ in requests),
+                )
+                for d in range(len(coords))
+            )
+        shape = tuple(s.stop - s.start for s in box)
+        if isinstance(decoder, AsyncChunkTransform):
+            buf = await getter.get(prototype=prototype)
+            block = None if buf is None else (await decoder.decode_chunk(buf, spec))[box]
+        elif type(decoder) is BytesCodec:
+            block = await decoder._decode_partial_single(getter, box, spec)
+        else:
+            block = prototype.nd_buffer.empty(
+                shape=shape, dtype=spec.dtype.to_native_dtype(), order=spec.order
+            )
+            results = await pipeline.read(
+                [(getter, spec, box, (slice(None),) * len(box), shape == spec.shape)], block
+            )
+            if not config.read_missing_chunks and results and results[0]["status"] == "missing":
+                block = None
+        if block is None:
+            check_missing()
+        _place(block, requests, spec, box)
+
+    await concurrent_foreach(((coord,) for coord in chunks), read_chunk, min(limit, len(chunks)))

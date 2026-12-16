@@ -129,6 +129,65 @@ Views follow zarr-indexing's selection rules, which differ from eager indexing:
 - A view does not follow a later `resize`; take a new one.
 - The view inherits Zarr v3 dimension names.
 
+### Reading several views together
+
+`gather` returns one NumPy array per view in input order. Views of the same
+underlying AsyncArray share reads of overlapping storage chunks. Opening the
+same path twice creates independent sources. Both batch functions accept a
+mix of synchronous and asynchronous views. Pass the views directly so the
+reader can share I/O. Gather uses the same chunk projections and result
+placement as `zarr_indexing.iter_filled`. Use `iter_filled` to iterate over
+completed destinations or `await gather_async(...)` to await a Zarr batch.
+
+```python
+from zarr.experimental import gather, gather_async
+
+x, y = gather([arr.lazy[0:100], arr.lazy[50:150]])
+
+# Inside an async function
+x, y = await gather_async([async_array.lazy[0:100], async_array.lazy[50:150]])
+```
+
+A data loader can use `Intervals` to read runs of nonzeros from two CSR
+arrays and rows of a dense array.
+Each writable destination must match its view's shape. Destinations may
+be disjoint regions of a larger batch. Assignment converts to their dtype.
+Pass a sequence even for one view, as in `gather([view])`. Views with a
+custom reader must use `view.result()` so the reader is respected.
+
+```python
+from zarr_indexing import Intervals
+
+runs = Intervals(indptr[rows], indptr[rows + 1])
+gather(
+    [data.lazy.oindex[runs], indices.lazy.oindex[runs], X.lazy.oindex[Intervals(rows, rows + 1), :]],
+    out=[batch_data, batch_indices, batch_x],
+)
+```
+
+Output elements must occupy distinct bytes within and between destinations.
+Transposed, reversed and strided destinations are supported.
+Decoding and dtype conversion may use temporary buffers. If the read fails
+or is cancelled, the destinations may contain partial results.
+
+Independent sources share the configured `async.concurrency` budget for chunk
+workers. Each shard worker can issue multiple byte-range requests through
+`Store.get_ranges`, which has its own concurrency and coalescing settings.
+For unit-stride slices and runs, the reader copies rectangular pieces from
+each storage chunk. Other selections may materialize chunk-local indices.
+With partial decoding, the built-in pipelines skip inner chunks between
+disjoint runs. The reader groups inner chunks by shard and copies their
+selected values directly into the destinations. It can hold the decoded
+chunks of each active shard in memory. When all inner chunks are needed,
+the reader fetches the shard in one request.
+A strided or fancy selection can still read intervening chunks.
+
+For a custom codec pipeline, the default batched reader calls the pipeline's
+existing `read()` once per touched storage key. For example, if two views
+select different rows of the same chunk, the pipeline reads the rectangle
+covering both requests. The reader copies each selection into its own
+destination. The pipeline sees that rectangle, which can include gaps.
+
 ## `CacheStore`
 
 Zarr Python 3.1.4 adds [`zarr.experimental.cache_store.CacheStore`][], which provides a dual-store caching implementation
