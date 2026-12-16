@@ -135,7 +135,9 @@ Views follow zarr-indexing's selection rules, which differ from eager indexing:
 underlying AsyncArray share reads of overlapping storage chunks. Opening the
 same path twice creates independent sources. Both batch functions accept a
 mix of synchronous and asynchronous views. Pass the views directly so the
-reader can share I/O.
+reader can share I/O. Gather uses the same chunk projections and result
+placement as `zarr_indexing.iter_filled`. Use `iter_filled` to iterate over
+completed destinations or `await gather_async(...)` to await a Zarr batch.
 
 ```python
 from zarr.experimental import gather, gather_async

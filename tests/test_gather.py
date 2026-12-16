@@ -104,6 +104,35 @@ def test_missing_chunks() -> None:
         gather([strict.lazy[2:6]])
 
 
+@pytest.mark.parametrize("shards", [None, (8192,)])
+def test_sparse_missing_chunk_broadcasts_fill(
+    monkeypatch: pytest.MonkeyPatch, shards: tuple[int, ...] | None
+) -> None:
+    arr = zarr.create_array(
+        {}, shape=(8192,), chunks=(4096,), shards=shards, dtype="i8", fill_value=-3
+    )
+    view = arr.lazy.oindex[zarr_indexing.Intervals([0, 4095], [1, 4096])]
+    out = np.zeros(4, dtype="f8")
+    full = np.full
+
+    def checked(shape: Any, *args: Any, **kwargs: Any) -> Any:
+        assert shape != (4096,), "allocated the gap between two runs in a missing chunk"
+        return full(shape, *args, **kwargs)
+
+    monkeypatch.setattr(np, "full", checked)
+    gather([view], out=[out[::2]])
+    assert_array_equal(out, [-3, 0, -3, 0])
+
+
+def test_integer_axis_with_repeated_runs() -> None:
+    a = make_array(shards=(8, 8))
+    runs = zarr_indexing.Intervals([7, 0, 7], [11, 3, 11])
+    row, col = gather([a.lazy.oindex[2, runs], a.lazy.oindex[runs, 1]])
+    idx = np.r_[7:11, 0:3, 7:11]
+    assert_array_equal(row, DATA[2, idx])
+    assert_array_equal(col, DATA[idx, 1])
+
+
 def test_zarr_v2_fortran_order() -> None:
     arr = zarr.create_array(
         {}, shape=DATA.shape, chunks=(4, 4), dtype="int32", zarr_format=2, order="F"
@@ -122,7 +151,7 @@ def test_empty_and_scalar_views() -> None:
 
 async def test_gather_existing_views_after_opt_in() -> None:
     arr = make_array()
-    views = [arr.lazy[0:2], arr.async_array.lazy[2:4]]
+    views = (arr.lazy[0:2], arr.async_array.lazy[2:4])
     with zarr.config.set({"experimental_lazy_indexing": False}):
         for first, second in (gather(views), await gather_async(views)):
             assert_array_equal(first, DATA[:2])
