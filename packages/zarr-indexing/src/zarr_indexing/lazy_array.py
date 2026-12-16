@@ -174,6 +174,7 @@ from zarr_indexing.chunk_resolution import (
 from zarr_indexing.domain import IndexDomain
 from zarr_indexing.errors import BoundsCheckError
 from zarr_indexing.grid import DimensionGrid, FixedDimension, dimension_grids_from_chunks
+from zarr_indexing.intervals import Intervals, index_extremes
 from zarr_indexing.output_map import ArrayMap, ConstantMap, DimensionMap
 from zarr_indexing.reader import (
     ReadContext,
@@ -671,15 +672,26 @@ class LazyArray:
         return cls(array).with_reader(numpy_reader)
 
     @classmethod
-    def from_zarr(cls, array: ZarrArrayLike) -> LazyArray:
+    def from_zarr(
+        cls, array: ZarrArrayLike, *, chunks: Sequence[int] | Sequence[Sequence[int]] | None = None
+    ) -> LazyArray:
         """Wrap a Zarr array and name its dimensions as the array does.
 
         The names are `array.metadata.dimension_names`, which Zarr v3 metadata may
         store. Zarr v2 metadata stores none, so a v2 array's view is unnamed until
         `with_dim_names` names it. `array` must have the `metadata` attribute that
         Zarr-Python 3 arrays have. This package does not import Zarr.
+
+        Pass a regular chunk shape or per-axis sizes as `chunks` to skip
+        partition discovery. A regular shape needs only one integer per axis,
+        even when the array has millions of chunks.
         """
-        return cls(array).with_dim_names(getattr(array.metadata, "dimension_names", None))
+        names = getattr(array.metadata, "dimension_names", None)
+        if chunks is None:
+            return cls(array).with_dim_names(names)
+        transform = IndexTransform.from_shape(array.shape)
+        grids = dimension_grids_from_chunks(chunks, array.shape)
+        return cls._derive(array, transform, grids, basic_reader).with_dim_names(names)
 
     @classmethod
     def _derive(
@@ -878,8 +890,8 @@ class LazyArray:
                 last = m.offset + m.stride * (domain.exclusive_max[d] - 1)
                 bounds.append((min(first, last), max(first, last) + 1))
             else:
-                coords = m.offset + m.stride * m.index_array
-                bounds.append((int(coords.min()), int(coords.max()) + 1))
+                ends = [m.offset + m.stride * e for e in index_extremes(m)]
+                bounds.append((min(ends), max(ends) + 1))
         return tuple(bounds)
 
     def strides(self) -> tuple[int, ...] | None:
@@ -1215,6 +1227,8 @@ class LazyArray:
             axis = names.index(name)
             if isinstance(wanted, slice):
                 rest[axis] = wanted
+            elif isinstance(wanted, Intervals):
+                raise IndexError("Use .oindex with Intervals and positional bounds")
             elif is_bool_scalar(wanted):
                 raise IndexError(f"dimension {name!r} takes a boolean array, not a boolean scalar")
             elif np.ndim(wanted) == 0:
