@@ -12,7 +12,7 @@ from hypothesis import given, settings
 from numpy.testing import assert_array_equal
 
 import zarr
-from zarr.errors import ChunkNotFoundError, LazyIndexingDisabledError
+from zarr.errors import ChunkNotFoundError
 from zarr.experimental import gather, gather_async
 from zarr.storage import LoggingStore, MemoryStore
 from zarr.testing.strategies import rectilinear_arrays, sharded_arrays, simple_arrays
@@ -120,11 +120,13 @@ def test_empty_and_scalar_views() -> None:
     assert scalar == DATA[4, 5]
 
 
-def test_flag_off_raises() -> None:
-    view = make_array().lazy[0:2]
+async def test_gather_existing_views_after_opt_in() -> None:
+    arr = make_array()
+    views = [arr.lazy[0:2], arr.async_array.lazy[2:4]]
     with zarr.config.set({"experimental_lazy_indexing": False}):
-        with pytest.raises(LazyIndexingDisabledError, match="gather"):
-            gather([view])
+        for first, second in (gather(views), await gather_async(views)):
+            assert_array_equal(first, DATA[:2])
+            assert_array_equal(second, DATA[2:4])
 
 
 def test_rejects_views_of_other_arrays() -> None:

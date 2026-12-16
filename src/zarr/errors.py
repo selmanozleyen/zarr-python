@@ -104,7 +104,7 @@ class UnknownCodecError(BaseZarrError):
     """
 
 
-class LazyIndexingDisabledError(BaseZarrError):
+class LazyIndexingDisabledError(BaseZarrError, AttributeError):
     """
     Raised when accessing `Array.lazy` while the ``experimental_lazy_indexing`` configuration option is off.
     """

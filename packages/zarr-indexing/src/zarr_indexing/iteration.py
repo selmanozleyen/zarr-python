@@ -70,6 +70,7 @@ from zarr_indexing.chunk_resolution import (
     StridedSet,
     plan_chunks,
 )
+from zarr_indexing.domain import IndexDomain
 from zarr_indexing.lazy_array import LazyArray, _partition_out_selection
 from zarr_indexing.reader import (
     _decompose_basic,
@@ -84,7 +85,6 @@ if TYPE_CHECKING:
 
     import numpy.typing as npt
 
-    from zarr_indexing.domain import IndexDomain
 
 __all__ = [
     "ChunkRead",
@@ -118,7 +118,8 @@ class ChunkRead:
 
     `crop` bounds all reads within the chunk. For rectangular runs, `runs`
     pairs crop-local source slices with result slices independently on each
-    axis. General selections use `residual` and `out_selection` instead.
+    axis. `drop_axes` removes singleton storage axes selected by integers.
+    General selections use `residual` and `out_selection` instead.
     """
 
     chunk_coords: tuple[int, ...]
@@ -126,9 +127,12 @@ class ChunkRead:
     out_selection: tuple[Any, ...]
     residual: IndexTransform | None = None
     runs: tuple[_AxisRuns, ...] = ()
+    drop_axes: tuple[int, ...] = ()
 
     def place(self, block: Any, out: Any) -> None:
         """Assign an already cropped block to the destination for the whole selection."""
+        if self.drop_axes:
+            block = block.squeeze(axis=self.drop_axes)
         if self.residual is not None:
             out[(*self.out_selection, ...)] = _lower(block, self.residual)
         elif len(self.runs) == 1:
@@ -159,30 +163,45 @@ def iter_chunk_reads(partition: GridPartition) -> Iterator[ChunkRead]:
     >>> out.tolist()
     [5, 6, 1, 2]
     """
+    yield from _iter_chunk_reads(partition, unit_step=True)
+
+
+def _iter_chunk_reads(partition: GridPartition, *, unit_step: bool) -> Iterator[ChunkRead]:
     axes = partition.sets
+    shape = partition.transform.domain.shape
     if (
         axes
         and not partition.joint_sets
-        and len(axes) == partition.transform.domain.ndim
         and all(
-            axis.input_dimension == d
-            and (
-                isinstance(axis, IntervalSet) or (isinstance(axis, StridedSet) and axis.stride == 1)
-            )
-            for d, axis in enumerate(axes)
+            isinstance(axis, IntervalSet)
+            or (isinstance(axis, StridedSet) and (axis.input_dimension is None or axis.stride == 1))
+            for axis in axes
         )
     ):
-        yield from _boxes(axes)
-        return
+        # A literal transform can retain a length-one axis for an integer.
+        # A positional selection drops that axis from the result instead.
+        dims = tuple(axis.input_dimension for axis in axes)
+        if len(dims) == len(shape) and all(
+            d == i or (d is None and shape[i] == 1) for i, d in enumerate(dims)
+        ):
+            yield from _boxes(axes, ())
+            return
+        if shape and tuple(d for d in dims if d is not None) == tuple(range(len(shape))):
+            yield from _boxes(axes, tuple(i for i, d in enumerate(dims) if d is None))
+            return
 
+    # A loader with the entire chunk in memory can slice it with strides.
+    decompose = _decompose_unit_step if unit_step else _decompose_basic
     shift = tuple(-x for x in partition.transform.domain.inclusive_min)
     for projection in partition:
-        crop, residual = _decompose_unit_step(projection.chunk_transform)
+        crop, residual = decompose(projection.chunk_transform)
         selection = _partition_out_selection(projection.cell_transform.translate(shift))
         yield ChunkRead(projection.chunk_coords, crop, selection, residual)
 
 
-def _boxes(axes: Sequence[StridedSet | IndexedSet | IntervalSet]) -> Iterator[ChunkRead]:
+def _boxes(
+    axes: Sequence[StridedSet | IndexedSet | IntervalSet], drop: tuple[int, ...]
+) -> Iterator[ChunkRead]:
     # Each table already groups fragments by chunk. Take the product of
     # chunk rows here and defer the product of fragments until placement.
     columns: list[list[_AxisGroup]] = []
@@ -204,7 +223,9 @@ def _boxes(axes: Sequence[StridedSet | IndexedSet | IntervalSet]) -> Iterator[Ch
         columns.append(groups)
     for combination in product(*columns):
         coords, crop, runs = zip(*combination, strict=True)
-        yield ChunkRead(coords, crop, (), runs=runs)
+        if drop:
+            runs = tuple(r for d, r in enumerate(runs) if d not in drop)
+        yield ChunkRead(coords, crop, (), runs=runs, drop_axes=drop)
 
 
 def select_together(
@@ -397,19 +418,8 @@ class _Piece:
     """Where the chunk is, or the view itself if its source has no grid."""
 
     coords: tuple[int, ...] | None
-    """The index of the chunk in the grid, or `None` without a grid."""
-
     chunk_domain: IndexDomain
-    """The chunk in coordinates of the source array."""
-
-    crop: tuple[slice, ...]
-    """What to cut from the chunk first, to keep the cost to what the piece spans."""
-
-    residual: IndexTransform
-    """What to take from that."""
-
-    out: tuple[Any, ...]
-    """Where it goes in the view's values."""
+    read: ChunkRead
 
     @property
     def key(self) -> Hashable:
@@ -434,19 +444,21 @@ def _pieces(view: LazyArray) -> list[_Piece]:
     if grids is None:
         # Without a grid there is nothing smaller than the source to share.
         whole = IndexTransform.from_shape(view.shape)
-        return [_Piece(view, None, whole.domain, (), whole, ())]
+        return [_Piece(view, None, whole.domain, ChunkRead((), (), (), whole))]
     source = _Source.of(view)
+    partition = plan_chunks(view.transform, grids).partition()
     pieces: list[_Piece] = []
-    for part in view.parts():
-        crop, residual = _decompose_basic(part.projection.chunk_transform)
-        domain = part.projection.chunk_domain
-        pieces.append(_Piece(source, part.base_coords, domain, crop, residual, part.out_selection))
+    for read in _iter_chunk_reads(partition, unit_step=False):
+        coords = read.chunk_coords
+        low = tuple(g.chunk_offset(i) for g, i in zip(grids, coords, strict=True))
+        high = tuple(x + g.data_size(i) for x, g, i in zip(low, grids, coords, strict=True))
+        pieces.append(_Piece(source, coords, IndexDomain(low, high), read))
     return pieces
 
 
 def _place(piece: _Piece, block: Any, out: Any) -> None:
     """Copy a piece from its loaded chunk to the array that collects the view's values."""
-    out[(*piece.out, ...)] = _lower(block[(*piece.crop, ...)], piece.residual)
+    piece.read.place(block[(*piece.read.crop, ...)], out)
 
 
 def _load(

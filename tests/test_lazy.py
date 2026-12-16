@@ -166,10 +166,10 @@ def test_async_view_no_implicit_io() -> None:
 def test_flag_off_raises() -> None:
     arr = make_array()
     with zarr.config.set({"experimental_lazy_indexing": False}):
-        with pytest.raises(LazyIndexingDisabledError, match="ZARR_EXPERIMENTAL_LAZY_INDEXING"):
-            _ = arr.lazy
-        with pytest.raises(LazyIndexingDisabledError):
-            _ = arr.async_array.lazy
+        for source in (arr, arr.async_array):
+            assert not hasattr(source, "lazy")
+            with pytest.raises(LazyIndexingDisabledError, match="ZARR_EXPERIMENTAL_LAZY_INDEXING"):
+                _ = source.lazy
 
 
 def test_flag_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -266,10 +266,11 @@ async def test_cancelled_store_read_propagates(monkeypatch: pytest.MonkeyPatch) 
         await view.result()
 
 
-async def test_async_result_checks_flag_before_read() -> None:
-    view = make_array().async_array.lazy[:1]
-    with (
-        zarr.config.set({"experimental_lazy_indexing": False}),
-        pytest.raises(LazyIndexingDisabledError),
-    ):
-        await view.result()
+async def test_existing_views_survive_leaving_config_context() -> None:
+    arr = make_array()
+    with zarr.config.set({"experimental_lazy_indexing": False}):
+        with zarr.config.set({"experimental_lazy_indexing": True}):
+            view = arr.lazy[:2]
+            async_view = arr.async_array.lazy[:2]
+        assert_array_equal(view[1].result(), DATA[1])
+        assert_array_equal(await async_view[1].result(), DATA[1])
