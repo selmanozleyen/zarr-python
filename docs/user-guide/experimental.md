@@ -125,11 +125,11 @@ view = async_array.lazy[10:20, ::2]
 values = await result_async(view)
 ```
 
-
 ### Reading several views together
 
 `gather` returns one NumPy array per view in input order. Views of the same
-array share reads of overlapping storage chunks. For async code use
+underlying AsyncArray share reads of overlapping storage chunks. Opening the
+same path twice creates independent sources. For async code use
 `await gather_async(views, out=...)` from the same module.
 
 ```python
@@ -157,6 +157,8 @@ gather(
 
 Output elements must occupy distinct bytes within and between destinations.
 Transposed, reversed and strided destinations are supported.
+Decoding and dtype conversion may use temporary buffers. If the read fails
+or is cancelled, the destinations may contain partial results.
 
 Independent sources share the configured `async.concurrency` budget for chunk
 workers. Each shard worker can issue multiple byte-range requests through

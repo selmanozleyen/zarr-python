@@ -8,6 +8,10 @@ on:
       - 'src/zarr/core/array.py'
       - 'src/zarr/experimental/**'
       - 'tests/test_lazy.py'
+      - 'tests/test_gather.py'
+      - 'src/zarr/core/_gather.py'
+      - 'src/zarr/abc/codec.py'
+      - 'src/zarr/codecs/sharding.py'
       - 'pyproject.toml'
   workflow_dispatch:
 
@@ -25,11 +29,16 @@ jobs:
       - name: Test the released lazy extra
         run: |
           uv sync --frozen --extra lazy --group test
-          .venv/bin/python -c "import zarr_indexing"
-          .venv/bin/python -m pytest tests/test_lazy.py
+          .venv/bin/python -c "from zarr_indexing.testing import strategies"
+          .venv/bin/python -m pytest tests/test_lazy.py tests/test_gather.py
       - name: Test the workspace package
         env:
           PYTHONPATH: packages/zarr-indexing/src
         run: |
-          .venv/bin/python -c "from zarr_indexing import LazyArray; assert hasattr(LazyArray, 'from_zarr')"
-          .venv/bin/python -m pytest tests/test_lazy.py
+          .venv/bin/python - <<'PY'
+          from zarr_indexing import Intervals, LazyArray
+          from zarr_indexing.iteration import iter_chunk_reads
+          from zarr_indexing.testing import strategies
+          assert hasattr(LazyArray, "from_zarr")
+          PY
+          .venv/bin/python -m pytest tests/test_lazy.py tests/test_gather.py
