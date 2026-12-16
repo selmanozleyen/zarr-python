@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from zarr.core._gather import _read_array, _read_legacy
+from zarr.core._gather import _read_legacy
 from zarr.core.array import Array, AsyncArray
 from zarr.core.common import concurrent_foreach
 from zarr.core.config import config as zarr_config
@@ -19,16 +19,27 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import numpy.typing as npt
-    from zarr_indexing import ChunkPlan, LazyArray
+    from zarr_indexing import ChunkPlan, GridPartition, LazyArray
 
 
-__all__ = ["gather", "gather_async"]
+__all__ = ["GatherRead", "gather", "gather_async"]
 
 
 @dataclass(frozen=True, slots=True)
-class _Read:
+class GatherRead:
+    """A lazy storage-grid plan and its writable NumPy destination.
+
+    Inspect `plan.transform` without materializing the partition. The
+    destination may be strided and require dtype conversion on assignment.
+    """
+
     plan: ChunkPlan
     out: npt.NDArray[Any]
+
+    @property
+    def partition(self) -> GridPartition:
+        """The storage-grid partition, computed on first access."""
+        return self.plan.partition()
 
 
 def _has_overlap(array: npt.NDArray[Any]) -> bool:
@@ -146,8 +157,8 @@ async def gather_async(
         grids = dimension_grids_from_chunks(
             grid.chunk_shape if grid.is_regular else grid.chunk_sizes, source.shape
         )
-        reads = [_Read(plan_chunks(view.transform, grids), dest) for view, dest in pairs]
-        await _read_array(source.codec_pipeline, source, reads, per_source)
+        reads = [GatherRead(plan_chunks(view.transform, grids), dest) for view, dest in pairs]
+        await source.codec_pipeline.read_gather(source, reads, concurrency=per_source)
 
     await concurrent_foreach(arrays.values(), read_source, workers)
     return outs

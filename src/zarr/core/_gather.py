@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from zarr.core.array import AsyncArray
     from zarr.core.array_spec import ArraySpec
     from zarr.core.buffer import NDBuffer
-    from zarr.experimental.gather import _Read
+    from zarr.experimental.gather import GatherRead
 
 
 type _Crop = ChunkRead | _LegacyRead
@@ -88,7 +88,7 @@ async def _read_legacy(
 
 
 async def _read_array(
-    pipeline: CodecPipeline, source: AsyncArray[Any], reads: Sequence[_Read], limit: int
+    pipeline: CodecPipeline, source: AsyncArray[Any], reads: Sequence[GatherRead], limit: int
 ) -> None:
     from zarr_indexing import dimension_grids_from_chunks, plan_chunks
     from zarr_indexing.iteration import iter_chunk_reads  # type: ignore[import-not-found,unused-ignore]

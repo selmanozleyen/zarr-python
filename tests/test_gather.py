@@ -12,6 +12,7 @@ from hypothesis import given, settings
 from numpy.testing import assert_array_equal
 
 import zarr
+from zarr.abc.codec import CodecPipeline
 from zarr.errors import ChunkNotFoundError, LazyIndexingDisabledError
 from zarr.experimental import gather, gather_async
 from zarr.storage import LoggingStore, MemoryStore
@@ -449,3 +450,37 @@ def test_sparse_missing_shard() -> None:
     strict = a.with_config({"read_missing_chunks": False})
     with pytest.raises(ChunkNotFoundError, match="c/0"):
         gather([strict.lazy[:2], strict.lazy[-2:]])
+
+
+@pytest.mark.skipif(not hasattr(zarr_indexing, "Intervals"), reason="requires interval support")
+def test_pipeline_receives_one_batch_per_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    a = make_array(shards=(8, 8))
+    b = make_array()
+    runs = zarr_indexing.Intervals([6, 1, 6], [10, 4, 10])
+    calls: list[Any] = []
+    default = CodecPipeline.read_gather
+
+    async def spy(self: CodecPipeline, array: Any, reads: Any, *, concurrency: int) -> None:
+        assert concurrency == zarr.config.get("async.concurrency") // 2
+        calls.append((array, reads))
+        await default(self, array, reads, concurrency=concurrency)
+
+    monkeypatch.setattr(CodecPipeline, "read_gather", spy)
+    out = np.empty((11, 26), dtype="float64")[:, ::2]
+    gather(
+        [a.lazy.oindex[runs, :], b.lazy[:1], a.async_array.lazy[2:4]],
+        out=[out, np.empty((1, 13)), np.empty((2, 13))],
+    )
+    (first, reads), (second, other) = sorted(calls, key=lambda pair: -len(pair[1]))
+    assert first is a.async_array
+    assert second is b.async_array
+    assert len(reads) == 2
+    assert len(other) == 1
+    assert reads[0].out is out
+    assert reads[0].plan.transform is reads[0].partition.transform
+    axis = reads[0].partition.sets[0]
+    assert isinstance(axis, zarr_indexing.IntervalSet)
+    # The repeated [6, 10) crosses a shard boundary both times.
+    assert_array_equal(axis.chunk, [0, 1])
+    assert_array_equal(axis.extent, [2, 3, 2, 2, 2])
+    assert_array_equal(out, DATA[np.r_[6:10, 1:4, 6:10]])

@@ -162,6 +162,17 @@ chunks of each active shard in memory. When all inner chunks are needed,
 the reader fetches the shard in one request.
 A strided or fancy selection can still read intervening chunks.
 
+### Customizing batched reads
+
+With `zarr_indexing.iteration.iter_chunk_reads` available, `gather` calls
+`CodecPipeline.read_gather(array, reads, concurrency=...)` once per source
+with nonempty requests. Each `GatherRead` pairs a lazy plan with a NumPy
+destination. Inspect `read.plan.transform` for the selection or
+`read.partition.sets` for compact storage-grid run tables. The concurrency
+argument gives the source its share of the chunk workers. Delegate
+unsupported batches to
+`await super().read_gather(array, reads, concurrency=concurrency)`.
+
 ## `CacheStore`
 
 Zarr Python 3.1.4 adds [`zarr.experimental.cache_store.CacheStore`][], which provides a dual-store caching implementation
