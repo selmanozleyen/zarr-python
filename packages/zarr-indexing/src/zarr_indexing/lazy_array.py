@@ -672,15 +672,26 @@ class LazyArray:
         return cls(array).with_reader(numpy_reader)
 
     @classmethod
-    def from_zarr(cls, array: ZarrArrayLike) -> LazyArray:
+    def from_zarr(
+        cls, array: ZarrArrayLike, *, chunks: Sequence[int] | Sequence[Sequence[int]] | None = None
+    ) -> LazyArray:
         """Wrap a Zarr array and name its dimensions as the array does.
 
         The names are `array.metadata.dimension_names`, which Zarr v3 metadata may
         store. Zarr v2 metadata stores none, so a v2 array's view is unnamed until
         `with_dim_names` names it. `array` must have the `metadata` attribute that
         Zarr-Python 3 arrays have. This package does not import Zarr.
+
+        Pass a regular chunk shape or per-axis sizes as `chunks` to skip
+        partition discovery. A regular shape needs only one integer per axis,
+        even when the array has millions of chunks.
         """
-        return cls(array).with_dim_names(getattr(array.metadata, "dimension_names", None))
+        names = getattr(array.metadata, "dimension_names", None)
+        if chunks is None:
+            return cls(array).with_dim_names(names)
+        transform = IndexTransform.from_shape(array.shape)
+        grids = dimension_grids_from_chunks(chunks, array.shape)
+        return cls._derive(array, transform, grids, basic_reader).with_dim_names(names)
 
     @classmethod
     def _derive(
