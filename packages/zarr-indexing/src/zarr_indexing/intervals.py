@@ -112,6 +112,22 @@ class Intervals:
         return concat_ranges(self.lo, self.hi)
 
 
+def slice_intervals(runs: Intervals, start: int, size: int) -> Intervals:
+    """Take a contiguous positional slice, clipping only the two boundary runs."""
+    if size == 0:
+        return Intervals([], [])
+    if size == runs.size:
+        return runs
+    ends = np.cumsum(runs.hi - runs.lo)
+    first = int(ends.searchsorted(start, side="right"))
+    last = int(ends.searchsorted(start + size))
+    lo = runs.lo[first : last + 1].copy()
+    hi = runs.hi[first : last + 1].copy()
+    lo[0] += start - (int(ends[first - 1]) if first else 0)
+    hi[-1] -= int(ends[last]) - (start + size)
+    return Intervals(lo, hi)
+
+
 def concat_ranges(lo: npt.NDArray[np.intp], hi: npt.NDArray[np.intp]) -> npt.NDArray[np.intp]:
     """`np.r_[lo[0]:hi[0], lo[1]:hi[1], ...]` for `lo <= hi`."""
     lengths = hi - lo
@@ -175,6 +191,19 @@ class IntervalArrayMap(ArrayMap):
             values = frozen_copy(self.intervals.indices().reshape(self._shape))
             object.__setattr__(self, "_index_array", values)
         return values
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, IntervalArrayMap):
+            return (
+                self.shape == other.shape
+                and self.offset == other.offset
+                and self.stride == other.stride
+                and self.intervals == other.intervals
+            )
+        return super().__eq__(other)
+
+    # An equivalent explicit ArrayMap must have the same hash.
+    __hash__ = ArrayMap.__hash__
 
     def _with_affine(self, offset: int, stride: int) -> ArrayMap:
         """The same intervals under a different affine adjustment, still stored as intervals."""

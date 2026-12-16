@@ -41,7 +41,7 @@ from zarr_indexing._selector import as_scalar_index, require_index
 from zarr_indexing.boundary import validate_advanced_selection
 from zarr_indexing.domain import IndexDomain
 from zarr_indexing.errors import BoundsCheckError, VindexInvalidSelectionError
-from zarr_indexing.intervals import IntervalArrayMap, Intervals
+from zarr_indexing.intervals import IntervalArrayMap, Intervals, slice_intervals
 from zarr_indexing.output_map import (
     ArrayMap,
     ConstantMap,
@@ -1512,6 +1512,25 @@ def _apply_basic_indexing(transform: IndexTransform, selection: Any) -> IndexTra
             else:
                 raise RuntimeError(f"unexpected: dimension {d} not handled")
         else:
+            if isinstance(m, IntervalArrayMap):
+                # Basic indexing can also insert or drop axes before the runs.
+                axis = m.axis
+                lo = transform.domain.inclusive_min[axis]
+                if axis in dropped_dims:
+                    run = slice_intervals(m.intervals, dim_int_val[axis] - lo, 1)
+                    new_output.append(array_map_or_constant(run.lo, m.offset, m.stride))
+                    continue
+                start, step, _ = dim_slice_params[axis]
+                if step == 1:
+                    new_axis = old_to_new_dim[axis]
+                    runs = slice_intervals(m.intervals, start - lo, new_domain.shape[new_axis])
+                    if runs.size == 1:
+                        new_output.append(array_map_or_constant(runs.lo, m.offset, m.stride))
+                    else:
+                        new_output.append(
+                            IntervalArrayMap(runs, new_axis, new_dim_idx, m.offset, m.stride)
+                        )
+                    continue
             # m: ArrayMap (OutputIndexMap = ConstantMap | DimensionMap | ArrayMap).
             # A result narrowed to a single coordinate collapses to the
             # ConstantMap it equals — whether an integer consumed the dependency
