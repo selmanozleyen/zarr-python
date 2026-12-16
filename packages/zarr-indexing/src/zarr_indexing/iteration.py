@@ -58,14 +58,22 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from itertools import product
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from zarr_indexing.chunk_resolution import plan_chunks
-from zarr_indexing.lazy_array import LazyArray
+from zarr_indexing.chunk_resolution import (
+    GridPartition,
+    IndexedSet,
+    IntervalSet,
+    StridedSet,
+    plan_chunks,
+)
+from zarr_indexing.lazy_array import LazyArray, _partition_out_selection
 from zarr_indexing.reader import (
     _decompose_basic,
+    _decompose_unit_step,
     _lower,
 )
 from zarr_indexing.transform import IndexTransform
@@ -79,9 +87,11 @@ if TYPE_CHECKING:
     from zarr_indexing.domain import IndexDomain
 
 __all__ = [
+    "ChunkRead",
     "Selection",
     "SelectionPlan",
     "iter_by_chunk",
+    "iter_chunk_reads",
     "iter_filled",
     "iter_values",
     "plan_selection",
@@ -96,6 +106,105 @@ __all__ = [
 
 type Selection = LazyArray | Mapping[str, LazyArray] | SelectionPlan
 """A declared selection: one view, a mapping of names to views, or a plan of either."""
+
+
+type _AxisRuns = tuple[tuple[slice, slice], ...]
+type _AxisGroup = tuple[int, slice, _AxisRuns]
+
+
+@dataclass(frozen=True, slots=True)
+class ChunkRead:
+    """One touched chunk of a selection and its zero-origin result placement.
+
+    `crop` bounds all reads within the chunk. For rectangular runs, `runs`
+    pairs crop-local source slices with result slices independently on each
+    axis. General selections use `residual` and `out_selection` instead.
+    """
+
+    chunk_coords: tuple[int, ...]
+    crop: tuple[slice, ...]
+    out_selection: tuple[Any, ...]
+    residual: IndexTransform | None = None
+    runs: tuple[_AxisRuns, ...] = ()
+
+    def place(self, block: Any, out: Any) -> None:
+        """Assign an already cropped block to the destination for the whole selection."""
+        if self.residual is not None:
+            out[(*self.out_selection, ...)] = _lower(block, self.residual)
+        elif len(self.runs) == 1:
+            for src, dst in self.runs[0]:
+                out[dst] = block[src]
+        else:
+            for parts in product(*self.runs):
+                srcs, dsts = zip(*parts, strict=True)
+                out[dsts] = block[srcs]
+
+
+def iter_chunk_reads(partition: GridPartition) -> Iterator[ChunkRead]:
+    """Project a storage partition into chunk-local crops and result placements.
+
+    Yield once per touched chunk. Unit-stride slices and intervals in axis
+    order keep their run fragments grouped by axis. General selections use
+    a residual transform over the crop. No source is read.
+
+    Examples
+    --------
+    >>> from zarr_indexing import IndexTransform, Intervals, dimension_grids_from_chunks
+    >>> transform = IndexTransform.from_shape((8,)).oindex[Intervals([5, 1], [7, 3])]
+    >>> grids = dimension_grids_from_chunks((8,), (8,))
+    >>> partition = plan_chunks(transform, grids).partition()
+    >>> out = np.empty(4, dtype=int)
+    >>> for read in iter_chunk_reads(partition):
+    ...     read.place(np.arange(8)[read.crop], out)
+    >>> out.tolist()
+    [5, 6, 1, 2]
+    """
+    axes = partition.sets
+    if (
+        axes
+        and not partition.joint_sets
+        and len(axes) == partition.transform.domain.ndim
+        and all(
+            axis.input_dimension == d
+            and (
+                isinstance(axis, IntervalSet) or (isinstance(axis, StridedSet) and axis.stride == 1)
+            )
+            for d, axis in enumerate(axes)
+        )
+    ):
+        yield from _boxes(axes)
+        return
+
+    shift = tuple(-x for x in partition.transform.domain.inclusive_min)
+    for projection in partition:
+        crop, residual = _decompose_unit_step(projection.chunk_transform)
+        selection = _partition_out_selection(projection.cell_transform.translate(shift))
+        yield ChunkRead(projection.chunk_coords, crop, selection, residual)
+
+
+def _boxes(axes: Sequence[StridedSet | IndexedSet | IntervalSet]) -> Iterator[ChunkRead]:
+    # Each table already groups fragments by chunk. Take the product of
+    # chunk rows here and defer the product of fragments until placement.
+    columns: list[list[_AxisGroup]] = []
+    for axis in axes:
+        if isinstance(axis, IndexedSet):
+            raise TypeError("indexed axes require general projections")
+        groups: list[_AxisGroup] = []
+        starts = axis.local_start.tolist()
+        stops = (axis.local_start + axis.extent).tolist()
+        origins = axis.origin.tolist()
+        for row, coord in enumerate(axis.chunk.tolist()):
+            span = axis.run(row) if isinstance(axis, IntervalSet) else slice(row, row + 1)
+            lo, hi = min(starts[span]), max(stops[span])
+            runs = tuple(
+                (slice(a - lo, b - lo), slice(pos, pos + (b - a)))
+                for a, b, pos in zip(starts[span], stops[span], origins[span], strict=True)
+            )
+            groups.append((coord, slice(lo, hi), runs))
+        columns.append(groups)
+    for combination in product(*columns):
+        coords, crop, runs = zip(*combination, strict=True)
+        yield ChunkRead(coords, crop, (), runs=runs)
 
 
 def select_together(

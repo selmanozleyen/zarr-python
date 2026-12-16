@@ -490,6 +490,28 @@ output coordinate space. The canonical row selection has a one-dimensional
 request and a two-dimensional source, so its paired projections have request
 rank one and source rank two.
 
+### Runs of indices: `Intervals`
+
+`Intervals(lo, hi)` in `.oindex` selects the half-open runs `[lo[i], hi[i])` in
+order, what `np.r_[lo[0]:hi[0], ...]` selects, without listing every index.
+Runs can overlap or repeat. Empty runs disappear and consecutive runs that
+touch are merged. To select the values of several CSR rows, use
+`Intervals(indptr[rows], indptr[rows + 1])`.
+
+For a unit-stride axis the partition stores one entry per run fragment at a
+chunk boundary. Materializing a projection with several fragments in the same
+chunk can build index arrays for that chunk. Comparing, hashing, JSON, further
+indexing and selecting on a strided or reversed view can expand the entire
+selection. Pickling, `bounding_box()` and `repr` preserve the compact form.
+Backends can use `zarr_indexing.iteration.iter_chunk_reads(partition)` to
+get one bounding crop per touched chunk. Unit-stride runs remain grouped
+by axis without expanding indices. Apply each crop to its chunk and
+call `read.place(cropped_block, out)` to fill the result.
+
+```python
+--8<-- "snippets/intervals.py:intervals"
+```
+
 ### Order and duplicates need the request-side projection
 
 Orthogonal indexing (`.oindex`) applies each axis's indexer
@@ -568,10 +590,12 @@ the second row on both of its transforms:
 --8<-- "snippets/grid_partition.py:strided-tables"
 ```
 
-There are three kinds of table, matching the three map kinds and the one
-arrangement that does not factor. A `StridedSet` holds a `ConstantMap` or
-`DimensionMap` axis; an `IndexedSet` holds an orthogonal `ArrayMap` axis
-(`.oindex`) with its coordinates grouped by chunk; and each `JointSet` holds one connected group of index arrays. Arrays
+There are four kinds of table: one per map kind, one for intervals, and one
+for the arrangement that does not factor. A `StridedSet`
+holds a `ConstantMap` or `DimensionMap` axis; an `IndexedSet` holds an
+orthogonal `ArrayMap` axis (`.oindex`) with its coordinates grouped by chunk;
+an `IntervalSet` holds an axis selected with `Intervals`, as the intervals
+split at chunk boundaries; and each `JointSet` holds one connected group of index arrays. Arrays
 sharing request axes are sorted together; independent groups are separate
 tables in `joint_sets`. Singleton broadcast axes retain this independence. The
 [API reference](../api/chunk_resolution.md) documents every column.
