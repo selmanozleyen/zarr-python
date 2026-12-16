@@ -156,7 +156,6 @@ async def test_async_views() -> None:
     assert_array_equal(y, DATA[1:4, :4])
 
 
-@pytest.mark.skipif(not hasattr(zarr_indexing, "Intervals"), reason="requires interval support")
 async def test_async_interval_view() -> None:
     a = make_array(shards=(8, 8)).async_array
     runs = zarr_indexing.Intervals([8, 1, 8], [10, 4, 10])
@@ -169,7 +168,6 @@ async def test_async_interval_view() -> None:
     assert_array_equal(out, expected)
 
 
-@pytest.mark.skipif(not hasattr(zarr_indexing, "Intervals"), reason="requires interval support")
 def test_out_fills_regions_of_one_batch_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
     # A CSR batch with empty rows, repeated rows and out-of-order runs.
     rng = np.random.default_rng(42)
@@ -247,7 +245,6 @@ def test_out_is_checked_before_reading(bad: Any, error: type[Exception], match: 
     assert store.counter["get"] == 0
 
 
-@pytest.mark.skipif(not hasattr(zarr_indexing, "Intervals"), reason="requires interval support")
 def test_runs_on_both_axes() -> None:
     a = make_array(shards=(8, 8), compressors=None)
     runs = zarr_indexing.Intervals([8, 0, 7], [11, 3, 10])
@@ -301,6 +298,25 @@ def test_overlapping_outputs() -> None:
     assert_array_equal(out[:6], DATA[[0, 3, 1, 4, 2, 5]])
 
 
+def test_disjoint_rows_skip_pairwise_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    a = make_array()
+    out = np.empty_like(DATA)
+    rows = list(out[::-1])
+    with monkeypatch.context() as patch:
+        # Each contiguous row has its own byte range, even in reverse order.
+        patch.setattr(np, "shares_memory", None)
+        gather([a.lazy[i] for i in reversed(range(len(out)))], out=rows)
+    assert_array_equal(out, DATA)
+
+
+def test_nested_byte_ranges_check_nonadjacent_outputs() -> None:
+    a = make_array()
+    out = np.empty(9, dtype="i4")
+    # The middle view fits in a gap of the first. The last overlaps the first.
+    with pytest.raises(ValueError, match="overlaps"):
+        gather([a.lazy[0, :5], a.lazy[0, :1], a.lazy[0, :1]], out=[out[::2], out[1:2], out[8:]])
+
+
 async def test_concurrent_sources_share_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
 
@@ -332,8 +348,6 @@ async def test_concurrent_sources_share_budget(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_reuses_general_partition(monkeypatch: pytest.MonkeyPatch) -> None:
-    if not hasattr(pytest.importorskip("zarr_indexing.iteration"), "iter_chunk_reads"):
-        pytest.skip("requires chunk read iteration")
     a = make_array()
     view = a.lazy.vindex[[0, 4, 2], [1, 0, 9]]
     monkeypatch.setattr(zarr_indexing.LazyArray, "parts", None)
@@ -363,16 +377,14 @@ def test_sparse_shard_skips_inner_gaps(monkeypatch: pytest.MonkeyPatch, pipeline
         assert_array_equal(last, DATA[14:16, 10:12])
         assert_array_equal(repeated, DATA[:3, :2])
 
-        if hasattr(zarr_indexing, "Intervals"):
-            runs = zarr_indexing.Intervals([12, 1, 12], [13, 3, 13])
-            (result,) = gather([arr.lazy.oindex[runs, runs]])
-            assert loaded[-1] == {(0, 0), (0, 3), (3, 0), (3, 3)}
-            idx = [12, 1, 2, 12]
-            assert_array_equal(result, DATA[np.ix_(idx, idx)])
+        runs = zarr_indexing.Intervals([12, 1, 12], [13, 3, 13])
+        (result,) = gather([arr.lazy.oindex[runs, runs]])
+        assert loaded[-1] == {(0, 0), (0, 3), (3, 0), (3, 3)}
+        idx = [12, 1, 2, 12]
+        assert_array_equal(result, DATA[np.ix_(idx, idx)])
 
 
 @pytest.mark.parametrize("shards", [None, (8,)])
-@pytest.mark.skipif(not hasattr(zarr_indexing, "Intervals"), reason="requires interval support")
 def test_compressed_runs_with_missing_chunks(shards: tuple[int, ...] | None) -> None:
     from zarr.codecs import BloscCodec
 
@@ -432,8 +444,10 @@ def test_custom_pipeline_keeps_its_read_method(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(
         type(arr.async_array), "codec_pipeline", property(lambda self: pipeline), raising=False
     )
-    (result,) = gather([arr.lazy[:2, :2]])
-    assert_array_equal(result, DATA[:2, :2])
+    # Two disjoint selections in one chunk share one ordinary pipeline read.
+    first, last = gather([arr.lazy[:1, :2], arr.lazy[3:4, :2]])
+    assert_array_equal(first, DATA[:1, :2])
+    assert_array_equal(last, DATA[3:4, :2])
     assert len(calls) == 1
 
 
@@ -470,6 +484,24 @@ def test_sparse_missing_shard() -> None:
     strict = a.with_config({"read_missing_chunks": False})
     with pytest.raises(ChunkNotFoundError, match="c/0"):
         gather([strict.lazy[:2], strict.lazy[-2:]])
+
+
+async def test_store_cancelled_read_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    store = MemoryStore()
+    a = zarr.create_array(store, data=np.arange(10), chunks=(2,))
+    out = np.full(10, -42)
+    original = store.get
+
+    async def get(key: str, *args: Any, **kwargs: Any) -> Any:
+        if key == "c/1":
+            raise asyncio.CancelledError
+        return await original(key, *args, **kwargs)
+
+    monkeypatch.setattr(store, "get", get)
+    with zarr.config.set({"async.concurrency": 1}), pytest.raises(asyncio.CancelledError):
+        await gather_async([a.lazy[:]], out=[out])
 
 
 @pytest.mark.parametrize("cancel", [True, False])
@@ -509,7 +541,6 @@ async def test_workers_stop_before_return(monkeypatch: pytest.MonkeyPatch, cance
             release.set()
 
 
-@pytest.mark.skipif(not hasattr(zarr_indexing, "Intervals"), reason="requires interval support")
 def test_pipeline_receives_one_batch_per_source(monkeypatch: pytest.MonkeyPatch) -> None:
     a = make_array(shards=(8, 8))
     b = make_array()

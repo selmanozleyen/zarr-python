@@ -207,6 +207,32 @@ def test_one_index_is_a_constant_and_none_is_empty() -> None:
     assert LazyArray.from_numpy(np.arange(10)).oindex[Intervals([3], [3])].shape == (0,)
 
 
+@pytest.mark.usefixtures("no_full_list")
+def test_basic_selection_preserves_runs() -> None:
+    source = np.arange(2 * 40 * 3).reshape(2, 40, 3)
+    view = LazyArray.from_numpy(source)
+    runs = Intervals([30, 2, 30], [34, 8, 34])
+    selected = view.oindex[:, runs, :]
+    assert selected[:].transform == view.oindex[:, runs, :].transform
+    rows = source[:, r_([30, 2, 30], [34, 8, 34]), :]
+    for key in (
+        np.s_[1, :, 1],
+        np.s_[None, :, 2:12, ::-1],
+        np.s_[:, 4:10, :],
+        np.s_[:, 4:5, :],
+        np.s_[:, 4, :],
+        np.s_[:, :0, :],
+    ):
+        np.testing.assert_array_equal(selected[key].result(), rows[key])
+    np.testing.assert_array_equal(selected[:, 2:12][:, 3:9].result(), rows[:, 5:11])
+
+
+def test_named_intervals_suggest_positional_selection() -> None:
+    view = LazyArray.from_numpy(np.arange(10)).with_dim_names(["row"])
+    with pytest.raises(IndexError, match=r"\.oindex"):
+        view.select_by_name({"row": Intervals([2], [5])})
+
+
 def test_further_selections_stay_correct() -> None:
     source = np.arange(40 * 3).reshape(40, 3)
     rows = source[r_([30, 2, 10], [34, 8, 15])]

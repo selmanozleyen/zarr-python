@@ -99,7 +99,8 @@ is unchanged. Lazy indexing is backed by
 [`zarr-indexing`](https://zarr.readthedocs.io/projects/zarr-indexing/) and is off by default:
 
 ```bash
-pip install "zarr[lazy]"
+# From a checkout until the indexing changes are released
+uv sync --extra lazy
 export ZARR_EXPERIMENTAL_LAZY_INDEXING=True  # or zarr.config.set({"experimental_lazy_indexing": True})
 ```
 
@@ -123,7 +124,7 @@ Views follow zarr-indexing's selection rules, which differ from eager indexing:
 - `.vindex` applies scalar indices first, so `lazy.vindex[0, ..., [1, 2]]` on shape `(2, 3, 4)` has shape `(3, 2)`, not NumPy's `(2, 3)`.
 - Sharded arrays group reads by shard. Widely spaced selections may read intervening inner chunks. On synchronous views use `view.with_parts_per_axis(arr.read_chunk_sizes)` to partition by inner chunk instead.
 - A view does not follow a later `resize`; take a new one.
-- On versions of zarr-indexing with label support, the view inherits Zarr v3 dimension names.
+- The view inherits Zarr v3 dimension names.
 
 ### Reading several views together
 
@@ -142,8 +143,8 @@ x, y = gather([arr.lazy[0:100], arr.lazy[50:150]])
 x, y = await gather_async([async_array.lazy[0:100], async_array.lazy[50:150]])
 ```
 
-With a version of zarr-indexing that provides `Intervals`, a data loader
-can request runs of nonzeros from two CSR arrays and rows of a dense array.
+A data loader can use `Intervals` to read runs of nonzeros from two CSR
+arrays and rows of a dense array.
 Each writable destination must match its view's shape. Destinations may
 be disjoint regions of a larger batch. Assignment converts to their dtype.
 Pass a sequence even for one view, as in `gather([view])`. Views with a
@@ -176,9 +177,15 @@ chunks of each active shard in memory. When all inner chunks are needed,
 the reader fetches the shard in one request.
 A strided or fancy selection can still read intervening chunks.
 
+For a custom codec pipeline, the default batched reader calls the pipeline's
+existing `read()` once per touched storage key. For example, if two views
+select different rows of the same chunk, the pipeline reads the rectangle
+covering both requests. The reader copies each selection into its own
+destination. The pipeline sees that rectangle, which can include gaps.
+
 ### Customizing batched reads
 
-With `zarr_indexing.iteration.iter_chunk_reads` available, `gather` calls
+`gather` calls
 `CodecPipeline.read_gather(array, reads, concurrency=...)` once per source
 with nonempty requests. Each `GatherRead` pairs a lazy plan with a NumPy
 destination. Inspect `read.plan.transform` for the selection or
