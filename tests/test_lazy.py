@@ -15,7 +15,7 @@ from numpy.testing import assert_array_equal
 
 import zarr
 from zarr.errors import LazyIndexingDisabledError
-from zarr.experimental import result_async
+from zarr.experimental import AsyncLazyArray
 from zarr.storage import LoggingStore, MemoryStore
 from zarr.testing.strategies import (
     orthogonal_indices,
@@ -138,8 +138,29 @@ def test_write() -> None:
     assert_array_equal(arr[...], expected)
 
 
-def test_async_array_lazy() -> None:
-    assert_array_equal(make_array().async_array.lazy[3:7, 1].result(), DATA[3:7, 1])
+async def test_async_array_lazy() -> None:
+    a = make_array()
+    # The source determines the contract even inside an active event loop.
+    sync_view = a.lazy[3:7, 1]
+    view = a.async_array.lazy[3:7, 1]
+    assert isinstance(view, AsyncLazyArray)
+    assert (view.shape, view.ndim, view.size, view.dtype) == ((4,), 1, 4, DATA.dtype)
+    assert view.transform.domain.shape == view.shape
+    assert_array_equal(await view.result(), sync_view.result())
+    assert_array_equal(await view[::-1].result(), DATA[3:7, 1][::-1])
+
+
+def test_async_view_no_implicit_io() -> None:
+    store = LoggingStore(store=MemoryStore())
+    view = make_array(store=store).async_array.lazy[:4]
+    store.counter.clear()
+    with pytest.raises(TypeError, match="await view.result"):
+        np.asarray(view)
+    with pytest.raises(TypeError, match="await view.result"):
+        bool(view)
+    with pytest.raises(TypeError):
+        view[0] = 0  # type: ignore[index]
+    assert dict(store.counter) == {}
 
 
 def test_flag_off_raises() -> None:
@@ -176,16 +197,20 @@ def test_full_shard_read() -> None:
 @pytest.mark.skipif(
     not hasattr(zarr_indexing.LazyArray, "from_zarr"), reason="requires dimension labels"
 )
-def test_lazy_dimension_names() -> None:
+async def test_lazy_dimension_names() -> None:
     a = zarr.create_array({}, data=DATA, chunks=(4, 4), dimension_names=("row", "feature"))
-    for source in (a, a.async_array):
-        view: Any = source.lazy
-        assert view.dim_names == ("row", "feature")
-        assert_array_equal(view.select_by_name({"row": slice(1, 3)}).result(), DATA[1:3])
+    view: Any = a.lazy
+    async_view = a.async_array.lazy
+    assert view.dim_names == async_view.dim_names == ("row", "feature")
+    key = {"row": slice(1, 3)}
+    assert_array_equal(view.select_by_name(key).result(), DATA[1:3])
+    assert_array_equal(await async_view.select_by_name(key).result(), DATA[1:3])
 
 
 @pytest.mark.parametrize("shards", [None, (8, 8)])
-def test_lazy_regular_grid(monkeypatch: pytest.MonkeyPatch, shards: tuple[int, int] | None) -> None:
+async def test_lazy_regular_grid(
+    monkeypatch: pytest.MonkeyPatch, shards: tuple[int, int] | None
+) -> None:
     a = make_array(shards=shards)
 
     def unexpected(_: Any) -> None:
@@ -194,15 +219,14 @@ def test_lazy_regular_grid(monkeypatch: pytest.MonkeyPatch, shards: tuple[int, i
     for name in ("read_chunk_sizes", "write_chunk_sizes"):
         monkeypatch.setattr(zarr.Array, name, property(unexpected))
     monkeypatch.setattr(type(a._chunk_grid), "chunk_sizes", property(unexpected))
-    for source in (a, a.async_array):
-        view = source.lazy[-1:, -1:]
-        assert_array_equal(view.result(), DATA[-1:, -1:])
+    assert_array_equal(a.lazy[-1:, -1:].result(), DATA[-1:, -1:])
+    assert_array_equal(await a.async_array.lazy[-1:, -1:].result(), DATA[-1:, -1:])
     a.resize((3, 5))
     assert_array_equal(a.lazy[:].result(), DATA[:3, :5])
 
 
 @pytest.mark.parametrize("shards", [None, (8, 8)])
-async def test_result_async(
+async def test_async_result(
     shards: tuple[int, int] | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = MemoryStore()
@@ -220,25 +244,23 @@ async def test_result_async(
     monkeypatch.setattr(store, "get", read)
     view = a.async_array.lazy[1:16:2].oindex[[6, 1, 1], ::-2]
     assert calls == 0
-    assert_array_equal(await result_async(view), DATA[1:16:2][[6, 1, 1], ::-2])
+    assert_array_equal(await view.result(), DATA[1:16:2][[6, 1, 1], ::-2])
     assert calls > 0
-    assert_array_equal(await result_async(a.lazy.vindex[[0, 9], [2, 4]]), DATA[[0, 9], [2, 4]])
-    scalar = await result_async(a.async_array.lazy[2, 3])
+    assert_array_equal(
+        await a.async_array.lazy.vindex[[0, 9], [2, 4]].result(), DATA[[0, 9], [2, 4]]
+    )
+    scalar = await a.async_array.lazy[2, 3].result()
     assert scalar.shape == ()
     assert scalar == DATA[2, 3]
     before = calls
-    assert (await result_async(a.async_array.lazy[:0])).shape == (0, 13)
+    assert (await a.async_array.lazy[:0].result()).shape == (0, 13)
     assert calls == before
 
 
-async def test_result_async_validation() -> None:
-    view = make_array().lazy
+async def test_async_result_checks_flag_before_read() -> None:
+    view = make_array().async_array.lazy[:1]
     with (
         zarr.config.set({"experimental_lazy_indexing": False}),
         pytest.raises(LazyIndexingDisabledError),
     ):
-        await result_async(view)
-    with pytest.raises(TypeError, match="lazy view"):
-        await result_async(zarr_indexing.LazyArray.from_numpy(DATA))
-    with pytest.raises(TypeError, match="view.result"):
-        await result_async(view.with_reader(zarr_indexing.numpy_reader))
+        await view.result()

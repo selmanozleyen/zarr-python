@@ -1,6 +1,6 @@
 """The experimental module is a site for exporting new or experimental Zarr features."""
 
 from zarr.core.chunk_grids import ChunkGrid, ChunkSpec
-from zarr.experimental.lazy import result_async
+from zarr.experimental.lazy import AsyncLazyArray
 
-__all__ = ["ChunkGrid", "ChunkSpec", "result_async"]
+__all__ = ["AsyncLazyArray", "ChunkGrid", "ChunkSpec"]

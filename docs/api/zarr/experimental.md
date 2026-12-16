@@ -4,10 +4,8 @@ title: experimental
 
 Experimental functionality is not stable and may change or be removed at any point.
 
-## Functions
-
-::: zarr.experimental.lazy.result_async
-
 ## Classes
+
+::: zarr.experimental.lazy.AsyncLazyArray
 
 ::: zarr.experimental.cache_store
