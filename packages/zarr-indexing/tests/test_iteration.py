@@ -15,7 +15,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from zarr_indexing import LazyArray, ReadContext, basic_reader, iteration
+from zarr_indexing import Intervals, LazyArray, ReadContext, basic_reader, iteration
 from zarr_indexing.iteration import (
     iter_by_chunk,
     iter_filled,
@@ -490,6 +490,20 @@ def test_copying_costs_what_a_piece_spans(key: Any) -> None:
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
     assert peak < 1 << 16
+
+
+@pytest.mark.parametrize("length", [1, 2])
+def test_fragmented_axes_use_vectorized_placement(length: int) -> None:
+    data = np.arange(256**2).reshape(256, 256)
+    start = np.arange(0, 256, 4)[::-1]
+    runs = Intervals(start, start + length)
+    view = LazyArray.from_numpy(data).with_parts(data.shape).oindex[runs, runs]
+
+    out = WritableSource(np.empty(view.shape, dtype=int), None)
+    list(iter_filled([(view, out)]))
+    indices = (start[:, None] + np.arange(length)).ravel()
+    np.testing.assert_array_equal(out._array, data[np.ix_(indices, indices)])
+    assert out.writes == 1
 
 
 def test_iter_filled_lazy_destinations() -> None:
