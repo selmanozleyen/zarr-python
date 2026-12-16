@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from importlib import import_module
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+from numpy.lib.array_utils import byte_bounds
 
-from zarr.core._gather import _read_array, _read_legacy
+from zarr.core._gather import _read_array
 from zarr.core.common import concurrent_foreach
 from zarr.core.config import config as zarr_config
 from zarr.core.sync import sync
@@ -45,6 +45,22 @@ def _has_overlap(array: npt.NDArray[Any]) -> bool:
             if np.shares_memory(rows[:1], rows[1:]):
                 return True
     return False
+
+
+def _check_disjoint(outs: Sequence[npt.NDArray[Any]]) -> None:
+    """Only compare views whose byte ranges intersect, including strided views."""
+    if len(outs) < 2:
+        return
+    bounds = sorted((*byte_bounds(out), i) for i, out in enumerate(outs) if out.size)
+    for pos, (_, stop, i) in enumerate(bounds):
+        for j in range(pos + 1, len(bounds)):
+            start, _, other = bounds[j]
+            if start >= stop:
+                break
+            if np.shares_memory(outs[i], outs[other]):
+                raise ValueError(
+                    f"destination {max(i, other)} overlaps destination {min(i, other)}"
+                )
 
 
 def gather(
@@ -112,8 +128,7 @@ async def gather_async(
                 raise ValueError(f"destination {position} is read-only")
             if _has_overlap(destination):
                 raise ValueError(f"destination {position} has overlapping elements")
-            if any(np.shares_memory(destination, prev) for prev in outs[:position]):
-                raise ValueError(f"destination {position} overlaps an earlier destination")
+        _check_disjoint(outs)
 
     arrays: dict[int, tuple[AsyncArray[Any], list[tuple[LazyArray, npt.NDArray[Any]]]]] = {}
     for source, view, destination in zip(sources, selections, outs, strict=True):
@@ -127,22 +142,11 @@ async def gather_async(
     workers = min(limit, len(arrays))
     per_source = limit // workers
 
-    try:
-        iteration = import_module("zarr_indexing.iteration")
-    except ModuleNotFoundError as e:
-        if e.name != "zarr_indexing.iteration":
-            raise
-        iteration = None
-
     async def read_source(
         source: AsyncArray[Any], pairs: list[tuple[LazyArray, npt.NDArray[Any]]]
     ) -> None:
         from zarr_indexing import dimension_grids_from_chunks, plan_chunks
 
-        if not hasattr(iteration, "iter_chunk_reads"):
-            # zarr-indexing 0.3 only exposes projections via LazyArray.parts().
-            await _read_legacy(source, pairs, per_source)
-            return
         grid = source._chunk_grid
         grids = dimension_grids_from_chunks(
             grid.chunk_shape if grid.is_regular else grid.chunk_sizes, source.shape

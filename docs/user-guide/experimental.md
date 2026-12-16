@@ -143,8 +143,8 @@ x, y = gather([arr.lazy[0:100], arr.lazy[50:150]])
 x, y = await gather_async([async_array.lazy[0:100], async_array.lazy[50:150]])
 ```
 
-With a version of zarr-indexing that provides `Intervals`, a data loader
-can request runs of nonzeros from two CSR arrays and rows of a dense array.
+A data loader can use `Intervals` to read runs of nonzeros from two CSR
+arrays and rows of a dense array.
 Each writable destination must match its view's shape. Destinations may
 be disjoint regions of a larger batch. Assignment converts to their dtype.
 Pass a sequence even for one view, as in `gather([view])`. Views with a
@@ -176,6 +176,12 @@ selected values directly into the destinations. It can hold the decoded
 chunks of each active shard in memory. When all inner chunks are needed,
 the reader fetches the shard in one request.
 A strided or fancy selection can still read intervening chunks.
+
+For a custom codec pipeline, the default batched reader calls the pipeline's
+existing `read()` once per touched storage key. For example, if two views
+select different rows of the same chunk, the pipeline reads the rectangle
+covering both requests. The reader copies each selection into its own
+destination. The pipeline sees that rectangle, which can include gaps.
 
 ## `CacheStore`
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -18,11 +18,10 @@ from zarr.core.common import concurrent_foreach
 from zarr.errors import ChunkNotFoundError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Sequence
 
     import numpy.typing as npt
-    from zarr_indexing import IndexTransform, LazyArray
-    from zarr_indexing.iteration import ChunkRead  # type: ignore[import-not-found,unused-ignore]
+    from zarr_indexing.iteration import ChunkRead
 
     from zarr.abc.codec import CodecPipeline
     from zarr.core.array import AsyncArray
@@ -31,48 +30,7 @@ if TYPE_CHECKING:
     from zarr.experimental.gather import _Read
 
 
-type _Crop = ChunkRead | _LegacyRead
-type _Destination = tuple[_Crop, npt.NDArray[Any]]
-type _Pieces = Iterator[_Destination]
-
-
-@dataclass(slots=True)
-class _LegacyRead:
-    chunk_coords: tuple[int, ...]
-    crop: tuple[slice, ...]
-    selection: tuple[Any, ...]
-    transform: IndexTransform
-
-    def place(self, block: Any, out: Any) -> None:
-        from zarr_indexing import ReadContext, numpy_reader
-
-        result = np.empty(self.transform.domain.shape, dtype=out.dtype)
-        numpy_reader.read_into(block, ReadContext(self.transform), result)
-        out[(*self.selection, ...)] = result
-
-
-def _legacy_pieces(
-    source: AsyncArray[Any],
-    inner: tuple[int, ...] | None,
-    pairs: Sequence[tuple[LazyArray, npt.NDArray[Any]]],
-) -> _Pieces:
-    """Adapt 0.3 projections until the lazy extra can require iter_chunk_reads."""
-    grid = source._chunk_grid
-    for view, dest in pairs:
-        if inner is not None or grid.is_regular:
-            view = view.with_parts(inner if inner is not None else grid.chunk_shape)
-        else:
-            view = view.with_parts_per_axis(grid.chunk_sizes)
-        for part in view.parts():
-            box = part.view.bounding_box()
-            if box is None:
-                continue
-            crop = tuple(
-                slice(a - start, b - start)
-                for (a, b), (start, _) in zip(box, part.box, strict=True)
-            )
-            transform = part.projection.chunk_transform.translate(tuple(-s.start for s in crop))
-            yield _LegacyRead(part.base_coords, crop, part.out_selection, transform), dest
+type _Destination = tuple[ChunkRead, npt.NDArray[Any]]
 
 
 def _decoder(pipeline: CodecPipeline) -> ArrayBytesCodec | AsyncChunkTransform | None:
@@ -83,38 +41,6 @@ def _decoder(pipeline: CodecPipeline) -> ArrayBytesCodec | AsyncChunkTransform |
         if all(type(c).decode is BaseCodec.decode for c in pipeline):
             return AsyncChunkTransform(codecs=tuple(pipeline))
     return None
-
-
-async def _read_legacy(
-    source: AsyncArray[Any], pairs: Sequence[tuple[LazyArray, npt.NDArray[Any]]], limit: int
-) -> None:
-    pipeline = source.codec_pipeline
-    decoder = _decoder(pipeline)
-    inner = decoder.chunk_shape if type(decoder) is ShardingCodec else None
-    await _read_chunks(pipeline, decoder, source, _legacy_pieces(source, inner, pairs), limit)
-
-
-async def _read_array(
-    pipeline: CodecPipeline, source: AsyncArray[Any], reads: Sequence[_Read], limit: int
-) -> None:
-    from zarr_indexing import dimension_grids_from_chunks, plan_chunks
-    from zarr_indexing.iteration import iter_chunk_reads  # type: ignore[import-not-found,unused-ignore]
-
-    decoder = _decoder(pipeline)
-    # ChunkPlan is lazy. Materialize only the partition that will be decoded.
-    grids = (
-        dimension_grids_from_chunks(decoder.chunk_shape, source.shape)
-        if type(decoder) is ShardingCodec
-        else None
-    )
-
-    def pieces() -> _Pieces:
-        for read in reads:
-            plan = read.plan if grids is None else plan_chunks(read.plan.transform, grids)
-            for piece in iter_chunk_reads(plan.partition()):
-                yield piece, read.out
-
-    await _read_chunks(pipeline, decoder, source, pieces(), limit)
 
 
 def _place(
@@ -142,14 +68,20 @@ def _place(
         piece.place(part, dest)
 
 
-async def _read_chunks(
-    pipeline: CodecPipeline,
-    decoder: ArrayBytesCodec | AsyncChunkTransform | None,
-    source: AsyncArray[Any],
-    pieces: _Pieces,
-    limit: int,
+async def _read_array(
+    pipeline: CodecPipeline, source: AsyncArray[Any], reads: Sequence[_Read], limit: int
 ) -> None:
-    """Group placements by storage key and schedule one worker per active key."""
+    from zarr_indexing import dimension_grids_from_chunks, plan_chunks
+    from zarr_indexing.iteration import iter_chunk_reads
+
+    decoder = _decoder(pipeline)
+    # ChunkPlan is lazy. Materialize only the partition that will be decoded.
+    grids = (
+        dimension_grids_from_chunks(decoder.chunk_shape, source.shape)
+        if type(decoder) is ShardingCodec
+        else None
+    )
+
     metadata = source.metadata
     config = source.config
     if metadata.zarr_format == 2:
@@ -157,12 +89,14 @@ async def _read_chunks(
     prototype = default_buffer_prototype()
     grid = source._chunk_grid
     chunks: dict[tuple[int, ...], dict[tuple[int, ...], list[_Destination]]] = {}
-    for piece, out in pieces:
-        if type(decoder) is ShardingCodec:
-            coords, inner = decoder._shard_coords(piece.chunk_coords, grid)
-        else:
-            coords, inner = piece.chunk_coords, ()
-        chunks.setdefault(coords, {}).setdefault(inner, []).append((piece, out))
+    for read in reads:
+        plan = read.plan if grids is None else plan_chunks(read.plan.transform, grids)
+        for piece in iter_chunk_reads(plan.partition()):
+            if type(decoder) is ShardingCodec:
+                coords, inner = decoder._shard_coords(piece.chunk_coords, grid)
+            else:
+                coords, inner = piece.chunk_coords, ()
+            chunks.setdefault(coords, {}).setdefault(inner, []).append((piece, read.out))
 
     async def read_chunk(coords: tuple[int, ...]) -> None:
         groups = chunks[coords]
