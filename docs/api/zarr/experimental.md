@@ -6,10 +6,10 @@ Experimental functionality is not stable and may change or be removed at any poi
 
 ## Classes
 
+::: zarr.experimental.lazy.AsyncLazyArray
+
 ::: zarr.experimental.cache_store
 
 ## Functions
-
-::: zarr.experimental.lazy.result_async
 
 ::: zarr.experimental.gather

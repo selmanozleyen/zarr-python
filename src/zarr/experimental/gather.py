@@ -4,22 +4,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from importlib import import_module
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
 from zarr.core._gather import _read_array, _read_legacy
-from zarr.core.array import Array, AsyncArray
 from zarr.core.common import concurrent_foreach
 from zarr.core.config import config as zarr_config
 from zarr.core.sync import sync
 from zarr.errors import LazyIndexingDisabledError
+from zarr.experimental.lazy import AsyncLazyArray, _source_array
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import numpy.typing as npt
     from zarr_indexing import ChunkPlan, LazyArray
+
+    from zarr.core.array import AsyncArray
 
 
 __all__ = ["gather", "gather_async"]
@@ -46,10 +48,11 @@ def _has_overlap(array: npt.NDArray[Any]) -> bool:
 
 
 def gather(
-    views: Sequence[LazyArray], *, out: Sequence[npt.NDArray[Any]] | None = None
+    views: Sequence[LazyArray | AsyncLazyArray], *, out: Sequence[npt.NDArray[Any]] | None = None
 ) -> list[npt.NDArray[Any]]:
     """Read lazy views of zarr arrays together, one result per view.
 
+    Views from `Array.lazy` and `AsyncArray.lazy` may be mixed.
     Views of the same array share storage chunk reads. Results follow input
     order, including repeated views. The built-in pipelines can share a
     shard fetch while decoding only the requested inner chunks.
@@ -67,7 +70,7 @@ def gather(
 
 
 async def gather_async(
-    views: Sequence[LazyArray], *, out: Sequence[npt.NDArray[Any]] | None = None
+    views: Sequence[LazyArray | AsyncLazyArray], *, out: Sequence[npt.NDArray[Any]] | None = None
 ) -> list[npt.NDArray[Any]]:
     """The asynchronous form of [`gather`][zarr.experimental.gather.gather]."""
     if not zarr_config.get("experimental_lazy_indexing"):
@@ -78,27 +81,25 @@ async def gather_async(
         )
     from zarr_indexing import BasicReader, LazyArray
 
-    if isinstance(views, LazyArray):
+    if isinstance(cast(object, views), LazyArray | AsyncLazyArray):
         raise TypeError("gather expects a sequence of views. For one view use gather([view]).")
-    views = tuple(views)
+    selections = tuple(v._view if isinstance(v, AsyncLazyArray) else v for v in views)
     sources: list[AsyncArray[Any]] = []
-    for view in views:
+    for view in selections:
         if not isinstance(view, LazyArray):
             raise TypeError("gather expects a sequence of lazy views")
-        array = view.array
-        if not isinstance(array, Array):
-            raise TypeError("gather expects lazy views of zarr arrays")
+        array = _source_array(view)
         if type(view.reader) is not BasicReader:
             raise TypeError("gather does not support custom readers. Use view.result() instead.")
         sources.append(array.async_array)
 
     if out is None:
-        outs = [np.empty(view.shape, dtype=np.dtype(view.dtype)) for view in views]
+        outs = [np.empty(view.shape, dtype=np.dtype(view.dtype)) for view in selections]
     else:
         outs = list(out)
-        if len(outs) != len(views):
-            raise ValueError(f"out has {len(outs)} destinations for {len(views)} views")
-        for position, (view, destination) in enumerate(zip(views, outs, strict=True)):
+        if len(outs) != len(selections):
+            raise ValueError(f"out has {len(outs)} destinations for {len(selections)} views")
+        for position, (view, destination) in enumerate(zip(selections, outs, strict=True)):
             if not isinstance(destination, np.ndarray):
                 raise TypeError(
                     f"destination {position} is a {type(destination).__name__}, not a NumPy array"
@@ -115,7 +116,7 @@ async def gather_async(
                 raise ValueError(f"destination {position} overlaps an earlier destination")
 
     arrays: dict[int, tuple[AsyncArray[Any], list[tuple[LazyArray, npt.NDArray[Any]]]]] = {}
-    for source, view, destination in zip(sources, views, outs, strict=True):
+    for source, view, destination in zip(sources, selections, outs, strict=True):
         if destination.size:
             arrays.setdefault(id(source), (source, []))[1].append((view, destination))
     if not arrays:

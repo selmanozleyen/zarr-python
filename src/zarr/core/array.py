@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     from zarr.codecs.sharding import IndexLocation, ShardingCodec
     from zarr.core.buffer import Buffer
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar
+    from zarr.experimental.lazy import AsyncLazyArray
     from zarr.storage import StoreLike
     from zarr.types import AnyArray, AnyAsyncArray, ArrayV2, ArrayV3, AsyncArrayV2, AsyncArrayV3
 
@@ -1751,9 +1752,11 @@ class AsyncArray[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         return AsyncVIndex(self)
 
     @property
-    def lazy(self) -> LazyArray:
-        """Experimental lazy indexing. Use `await zarr.experimental.result_async(view)` to read."""
-        return Array(self).lazy
+    def lazy(self) -> AsyncLazyArray:
+        """Build a lazy read without I/O. Materialize it with `await view.result()`."""
+        from zarr.experimental.lazy import AsyncLazyArray
+
+        return AsyncLazyArray(Array(self).lazy)
 
     async def resize(self, new_shape: ShapeLike, delete_outside_chunks: bool = True) -> None:
         """
@@ -3992,15 +3995,10 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
             view: LazyArray = LazyArray.from_zarr(self, chunks=chunks)
             return view
 
-        # 0.3.0 discovers every chunk size eagerly and predates from_zarr.
-        from zarr_indexing import IndexTransform, basic_reader, dimension_grids_from_chunks
+        # 0.3.0 discovers partitions through the array-like source's chunks.
+        from zarr.experimental.lazy import _ChunkedSource
 
-        return LazyArray._derive(
-            self,
-            IndexTransform.from_shape(self.shape),
-            dimension_grids_from_chunks(chunks, self.shape),
-            basic_reader,
-        )
+        return LazyArray(_ChunkedSource(self, chunks))
 
     def resize(self, new_shape: ShapeLike) -> None:
         """
