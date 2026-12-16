@@ -52,11 +52,18 @@ class _LegacyRead:
 
 
 def _legacy_pieces(
-    sizes: tuple[tuple[int, ...], ...], pairs: Sequence[tuple[LazyArray, npt.NDArray[Any]]]
+    source: AsyncArray[Any],
+    inner: tuple[int, ...] | None,
+    pairs: Sequence[tuple[LazyArray, npt.NDArray[Any]]],
 ) -> _Pieces:
     """Adapt 0.3 projections until the lazy extra can require iter_chunk_reads."""
+    grid = source._chunk_grid
     for view, dest in pairs:
-        for part in view.with_parts_per_axis(sizes).parts():
+        if inner is not None or grid.is_regular:
+            view = view.with_parts(inner if inner is not None else grid.chunk_shape)
+        else:
+            view = view.with_parts_per_axis(grid.chunk_sizes)
+        for part in view.parts():
             box = part.view.bounding_box()
             if box is None:
                 continue
@@ -83,8 +90,8 @@ async def _read_legacy(
 ) -> None:
     pipeline = source.codec_pipeline
     decoder = _decoder(pipeline)
-    sizes = source.read_chunk_sizes if type(decoder) is ShardingCodec else source.write_chunk_sizes
-    await _read_chunks(pipeline, decoder, source, _legacy_pieces(sizes, pairs), limit)
+    inner = decoder.chunk_shape if type(decoder) is ShardingCodec else None
+    await _read_chunks(pipeline, decoder, source, _legacy_pieces(source, inner, pairs), limit)
 
 
 async def _read_array(

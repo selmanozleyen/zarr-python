@@ -452,6 +452,43 @@ def test_sparse_missing_shard() -> None:
         gather([strict.lazy[:2], strict.lazy[-2:]])
 
 
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_workers_stop_before_return(monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
+    import asyncio
+
+    a = make_array()
+    out = np.full_like(DATA, -1)
+    active = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def get(*args: Any, **kwargs: Any) -> None:
+        nonlocal active
+        active += 1
+        try:
+            if active == 2:
+                started.set()
+                if not cancel:
+                    raise OSError("read failed")
+            await release.wait()
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(a.store, "get", get)
+    with zarr.config.set({"async.concurrency": 2}):
+        task = asyncio.create_task(gather_async([a.lazy[:]], out=[out]))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            if cancel:
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError if cancel else OSError):
+                await asyncio.wait_for(task, timeout=5)
+            assert active == 0
+            assert np.all(out == -1)
+        finally:
+            release.set()
+
+
 @pytest.mark.skipif(not hasattr(zarr_indexing, "Intervals"), reason="requires interval support")
 def test_pipeline_receives_one_batch_per_source(monkeypatch: pytest.MonkeyPatch) -> None:
     a = make_array(shards=(8, 8))

@@ -1752,7 +1752,7 @@ class AsyncArray[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
 
     @property
     def lazy(self) -> LazyArray:
-        """Experimental lazy indexing, see [Array.lazy][zarr.Array.lazy]. `result()` is synchronous."""
+        """Experimental lazy indexing. Use `await zarr.experimental.result_async(view)` to read."""
         return Array(self).lazy
 
     async def resize(self, new_shape: ShapeLike, delete_outside_chunks: bool = True) -> None:
@@ -3969,7 +3969,7 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
 
     @property
     def lazy(self) -> LazyArray:
-        """Experimental: a `zarr_indexing.LazyArray` view that reads only on `.result()`.
+        """Experimental: a `zarr_indexing.LazyArray` view with deferred reads.
 
         See [lazy indexing](../../user-guide/experimental.md#lazy-indexing-with-arraylazy).
         """
@@ -3985,12 +3985,22 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
             raise ImportError(
                 "Lazy indexing requires zarr-indexing: pip install 'zarr[lazy]'"
             ) from e
-        # zarr-indexing 0.3 predates dimension labels.
-        view = LazyArray.from_zarr(self) if hasattr(LazyArray, "from_zarr") else LazyArray(self)
-        # Let the sharding codec coalesce reads within each storage chunk.
-        if _sharding_codec(self.metadata) is not None:
-            return view.with_parts_per_axis(self.write_chunk_sizes)
-        return view
+        # Partition by storage chunk so the codec can coalesce reads within a shard.
+        grid = self._chunk_grid
+        chunks = grid.chunk_shape if grid.is_regular else grid.chunk_sizes
+        if hasattr(LazyArray, "from_zarr"):
+            view: LazyArray = LazyArray.from_zarr(self, chunks=chunks)
+            return view
+
+        # 0.3.0 discovers every chunk size eagerly and predates from_zarr.
+        from zarr_indexing import IndexTransform, basic_reader, dimension_grids_from_chunks
+
+        return LazyArray._derive(
+            self,
+            IndexTransform.from_shape(self.shape),
+            dimension_grids_from_chunks(chunks, self.shape),
+            basic_reader,
+        )
 
     def resize(self, new_shape: ShapeLike) -> None:
         """

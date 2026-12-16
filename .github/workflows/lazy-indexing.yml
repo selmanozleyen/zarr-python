@@ -1,0 +1,44 @@
+name: Lazy indexing
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/lazy-indexing.yml'
+      - 'packages/zarr-indexing/**'
+      - 'src/zarr/core/array.py'
+      - 'src/zarr/experimental/**'
+      - 'tests/test_lazy.py'
+      - 'tests/test_gather.py'
+      - 'src/zarr/core/_gather.py'
+      - 'src/zarr/abc/codec.py'
+      - 'src/zarr/codecs/sharding.py'
+      - 'pyproject.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lazy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Test the released lazy extra
+        run: |
+          uv sync --frozen --extra lazy --group test
+          .venv/bin/python -c "from zarr_indexing.testing import strategies"
+          .venv/bin/python -m pytest tests/test_lazy.py tests/test_gather.py
+      - name: Test the workspace package
+        env:
+          PYTHONPATH: packages/zarr-indexing/src
+        run: |
+          .venv/bin/python - <<'PY'
+          from zarr_indexing import Intervals, LazyArray
+          from zarr_indexing.iteration import iter_chunk_reads
+          from zarr_indexing.testing import strategies
+          assert hasattr(LazyArray, "from_zarr")
+          PY
+          .venv/bin/python -m pytest tests/test_lazy.py tests/test_gather.py
