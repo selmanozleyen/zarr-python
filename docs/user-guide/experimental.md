@@ -114,6 +114,9 @@ view = async_array.lazy[10:20, ::2]
 values = await view[3:5].oindex[:, [0, 4]].result()
 ```
 
+The flag controls access to `.lazy`. Views created while it is enabled remain
+usable after leaving the configuration context.
+
 A synchronous view also supports `numpy.asarray(view)` and writes through on
 assignment. Asynchronous views are read-only. Await the result before using
 NumPy so a conversion cannot trigger synchronous I/O.

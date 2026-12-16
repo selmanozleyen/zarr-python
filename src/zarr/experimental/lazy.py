@@ -10,7 +10,6 @@ import numpy as np
 from zarr.core.array import Array
 from zarr.core.common import concurrent_foreach
 from zarr.core.config import config
-from zarr.errors import LazyIndexingDisabledError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -92,8 +91,6 @@ class AsyncLazyArray:
 
     async def result(self) -> npt.NDArray[Any]:
         """Read this selection on the calling event loop."""
-        if not config.get("experimental_lazy_indexing"):
-            raise LazyIndexingDisabledError("Enable experimental_lazy_indexing to read lazy views.")
         from zarr_indexing import BasicReader, ReadContext, numpy_reader
 
         view = self._view
