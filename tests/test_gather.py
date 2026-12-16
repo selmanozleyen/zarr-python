@@ -129,7 +129,7 @@ def test_flag_off_raises() -> None:
 
 
 def test_rejects_views_of_other_arrays() -> None:
-    with pytest.raises(TypeError, match="zarr arrays"):
+    with pytest.raises(TypeError, match="Zarr array"):
         gather([zarr_indexing.LazyArray.from_numpy(DATA)[0:2]])
 
 
@@ -143,10 +143,30 @@ def test_fused_pipeline(shards: tuple[int, ...] | None) -> None:
 
 
 async def test_async_views() -> None:
-    a = make_array().async_array
-    x, y = await gather_async([a.lazy[:3], a.lazy[1:4]])
-    assert_array_equal(x, DATA[:3])
-    assert_array_equal(y, DATA[1:4])
+    store = LoggingStore(store=MemoryStore())
+    a = make_array(store=store)
+    view = a.async_array.lazy[:3, :4]
+    store.counter.clear()
+    with pytest.raises(TypeError, match="sequence of views"):
+        await gather_async(view)  # type: ignore[arg-type]
+    assert store.counter["get"] == 0
+    x, y = await gather_async([view, a.lazy[1:4, :4]])
+    assert store.counter["get"] == 1
+    assert_array_equal(x, DATA[:3, :4])
+    assert_array_equal(y, DATA[1:4, :4])
+
+
+@pytest.mark.skipif(not hasattr(zarr_indexing, "Intervals"), reason="requires interval support")
+async def test_async_interval_view() -> None:
+    a = make_array(shards=(8, 8)).async_array
+    runs = zarr_indexing.Intervals([8, 1, 8], [10, 4, 10])
+    view = a.lazy.oindex[runs, :][:, ::-2]
+    expected = DATA[np.r_[8:10, 1:4, 8:10], ::-2]
+    assert_array_equal(await view.result(), expected)
+    out = np.empty_like(expected)
+    (actual,) = await gather_async([view], out=[out])
+    assert actual is out
+    assert_array_equal(out, expected)
 
 
 @pytest.mark.skipif(not hasattr(zarr_indexing, "Intervals"), reason="requires interval support")
