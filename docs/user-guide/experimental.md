@@ -114,6 +114,9 @@ view = async_array.lazy[10:20, ::2]
 values = await view[3:5].oindex[:, [0, 4]].result()
 ```
 
+The flag controls access to `.lazy`. Views created while it is enabled remain
+usable after leaving the configuration context.
+
 A synchronous view also supports `numpy.asarray(view)` and writes through on
 assignment. Asynchronous views are read-only. Await the result before using
 NumPy so a conversion cannot trigger synchronous I/O.
@@ -132,7 +135,9 @@ Views follow zarr-indexing's selection rules, which differ from eager indexing:
 underlying AsyncArray share reads of overlapping storage chunks. Opening the
 same path twice creates independent sources. Both batch functions accept a
 mix of synchronous and asynchronous views. Pass the views directly so the
-reader can share I/O.
+reader can share I/O. Gather uses the same chunk projections and result
+placement as `zarr_indexing.iter_filled`. Use `iter_filled` to iterate over
+completed destinations or `await gather_async(...)` to await a Zarr batch.
 
 ```python
 from zarr.experimental import gather, gather_async

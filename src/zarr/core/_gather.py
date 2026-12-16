@@ -54,7 +54,8 @@ def _place(
     for piece, dest in targets:
         if values is None:
             shape = tuple(s.stop - s.start for s in piece.crop)
-            part = np.full(shape, fill_value_or_default(spec), dtype=spec.dtype.to_native_dtype())
+            fill = np.full((), fill_value_or_default(spec), dtype=spec.dtype.to_native_dtype())
+            part = np.broadcast_to(fill, shape)
         elif box is None:
             part = values[piece.crop]
         elif box == piece.crop:

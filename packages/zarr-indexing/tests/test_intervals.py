@@ -18,6 +18,7 @@ from zarr_indexing import (
     Intervals,
     IntervalSet,
     LazyArray,
+    iter_filled,
     plan_chunks,
 )
 from zarr_indexing.grid import dimension_grids_from_chunks
@@ -403,6 +404,35 @@ def test_read_boxes_for_repeated_runs(monkeypatch: pytest.MonkeyPatch) -> None:
         read.place(data[i * 4 : i * 4 + 4, j * 5 : j * 5 + 5][read.crop], out)
     idx = np.r_[6:9, 1:4, 6:9]
     np.testing.assert_array_equal(out, data[np.ix_(idx, idx)])
+
+
+@pytest.mark.parametrize("literal", [False, True])
+def test_integer_axis_keeps_chunk_reads_compact(
+    monkeypatch: pytest.MonkeyPatch, literal: bool
+) -> None:
+    data = np.arange(3 * 20 * 2).reshape(3, 20, 2)
+    runs = Intervals([11, 1, 11], [15, 5, 15])
+    view = LazyArray.from_numpy(data).with_parts((2, 20, 2))
+    if literal:
+        transform = IndexTransform.from_shape(data.shape).oindex[2, runs, 1]
+        selected = view[transform]
+    else:
+        selected = view.oindex[2, runs, 1]
+    expected = data[2, np.r_[11:15, 1:5, 11:15], 1].reshape(selected.shape)
+    grids = dimension_grids_from_chunks((2, 20, 2), data.shape)
+    partition = plan_chunks(selected.transform, grids).partition()
+
+    # Neither path should expand the runs into per-cell chunk projections.
+    monkeypatch.setattr("zarr_indexing.chunk_resolution._interval_piece", None)
+    (read,) = iter_chunk_reads(partition)
+    assert read.runs
+    out = np.empty_like(expected)
+    read.place(data[2:][read.crop], out)
+    np.testing.assert_array_equal(out, expected)
+
+    out.fill(-1)
+    list(iter_filled([(selected, out)]))
+    np.testing.assert_array_equal(out, expected)
 
 
 def test_read_general_projection_with_shifted_origin() -> None:

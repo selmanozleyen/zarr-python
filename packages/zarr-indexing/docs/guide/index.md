@@ -506,8 +506,9 @@ unit step. Pickling, `bounding_box()`, `repr` and comparing two interval maps
 also preserve the compact form. Hashing, JSON, comparison with an explicit
 index array, fancy indexing and strides on the run axis can expand the selection.
 Backends can use `zarr_indexing.iteration.iter_chunk_reads(partition)` to
-get one bounding crop per touched chunk. Unit-stride runs remain grouped
-by axis without expanding indices. Apply each crop to its chunk and
+get one bounding crop per touched chunk. This shares planning and placement
+with `iter_filled` and `iter_values`. Unit-stride runs in axis order stay
+compact with integer selections on other axes. Apply each crop to its chunk and
 call `read.place(cropped_block, out)` to fill the result.
 
 ```python

@@ -11,7 +11,6 @@ from numpy.lib.array_utils import byte_bounds
 from zarr.core.common import concurrent_foreach
 from zarr.core.config import config as zarr_config
 from zarr.core.sync import sync
-from zarr.errors import LazyIndexingDisabledError
 from zarr.experimental.lazy import AsyncLazyArray, _source_array
 
 if TYPE_CHECKING:
@@ -90,7 +89,7 @@ def gather(
     Without `out`, new arrays are returned. Views with a custom reader must
     be materialized separately with `view.result()`.
 
-    Enable with `zarr.config.set({"experimental_lazy_indexing": True})`.
+    The experimental flag is needed to create views with `.lazy` only.
     """
     return sync(gather_async(views, out=out))
 
@@ -99,12 +98,6 @@ async def gather_async(
     views: Sequence[LazyArray | AsyncLazyArray], *, out: Sequence[npt.NDArray[Any]] | None = None
 ) -> list[npt.NDArray[Any]]:
     """The asynchronous form of [`gather`][zarr.experimental.gather.gather]."""
-    if not zarr_config.get("experimental_lazy_indexing"):
-        raise LazyIndexingDisabledError(
-            "gather is experimental and disabled by default. Enable it with "
-            "zarr.config.set({'experimental_lazy_indexing': True}) or "
-            "ZARR_EXPERIMENTAL_LAZY_INDEXING=True"
-        )
     from zarr_indexing import BasicReader, LazyArray
 
     if isinstance(cast(object, views), LazyArray | AsyncLazyArray):
