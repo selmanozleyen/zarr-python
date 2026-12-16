@@ -116,7 +116,14 @@ Views follow zarr-indexing's selection rules, which differ from eager indexing:
 - Assignment, `arr.lazy[...] = values`, writes through.
 - A view does not follow a later `resize`; take a new one.
 - On versions of zarr-indexing with label support, the view inherits Zarr v3 dimension names.
-- `result()` is synchronous even on `AsyncArray.lazy`. In an event loop, use `await asyncio.to_thread(view.result)` to avoid blocking it.
+- `view.result()` is synchronous on both accessors. Use `result_async` for asynchronous reads with the default reader.
+
+```python
+from zarr.experimental import result_async
+
+view = async_array.lazy[10:20, ::2]
+values = await result_async(view)
+```
 
 ## `CacheStore`
 
