@@ -188,6 +188,17 @@ select different rows of the same chunk, the pipeline reads the rectangle
 covering both requests. The reader copies each selection into its own
 destination. The pipeline sees that rectangle, which can include gaps.
 
+### Customizing batched reads
+
+`gather` calls
+`CodecPipeline.read_gather(array, reads, concurrency=...)` once per source
+with nonempty requests. Each `GatherRead` pairs a lazy plan with a NumPy
+destination. Inspect `read.plan.transform` for the selection or
+`read.partition.sets` for compact storage-grid run tables. The concurrency
+argument gives the source its share of the chunk workers. Delegate
+unsupported batches to
+`await super().read_gather(array, reads, concurrency=concurrency)`.
+
 ## `CacheStore`
 
 Zarr Python 3.1.4 adds [`zarr.experimental.cache_store.CacheStore`][], which provides a dual-store caching implementation
