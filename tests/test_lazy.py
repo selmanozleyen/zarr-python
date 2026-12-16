@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
     from zarr.types import AnyArray
 
-zarr_indexing = pytest.importorskip("zarr_indexing")
+pytest.importorskip("zarr_indexing")
 
 pytestmark = pytest.mark.filterwarnings(
     "ignore::zarr.core.dtype.common.UnstableSpecificationWarning"
@@ -194,12 +194,9 @@ def test_full_shard_read() -> None:
     assert store.counter["get"] == 1
 
 
-@pytest.mark.skipif(
-    not hasattr(zarr_indexing.LazyArray, "from_zarr"), reason="requires dimension labels"
-)
 async def test_lazy_dimension_names() -> None:
     a = zarr.create_array({}, data=DATA, chunks=(4, 4), dimension_names=("row", "feature"))
-    view: Any = a.lazy
+    view = a.lazy
     async_view = a.async_array.lazy
     assert view.dim_names == async_view.dim_names == ("row", "feature")
     key = {"row": slice(1, 3)}
@@ -255,6 +252,18 @@ async def test_async_result(
     before = calls
     assert (await a.async_array.lazy[:0].result()).shape == (0, 13)
     assert calls == before
+
+
+async def test_cancelled_store_read_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = MemoryStore()
+    view = make_array(store=store).async_array.lazy[:2]
+
+    async def cancelled(*args: Any, **kwargs: Any) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(store, "get", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await view.result()
 
 
 async def test_async_result_checks_flag_before_read() -> None:

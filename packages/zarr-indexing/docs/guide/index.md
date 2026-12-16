@@ -500,9 +500,11 @@ touch are merged. To select the values of several CSR rows, use
 
 For a unit-stride axis the partition stores one entry per run fragment at a
 chunk boundary. Materializing a projection with several fragments in the same
-chunk can build index arrays for that chunk. Comparing, hashing, JSON, further
-indexing and selecting on a strided or reversed view can expand the entire
-selection. Pickling, `bounding_box()` and `repr` preserve the compact form.
+chunk can build index arrays for that chunk. Basic indexing keeps the runs
+compact when their axis is left alone, indexed with an integer or sliced with
+unit step. Pickling, `bounding_box()`, `repr` and comparing two interval maps
+also preserve the compact form. Hashing, JSON, comparison with an explicit
+index array, fancy indexing and strides on the run axis can expand the selection.
 Backends can use `zarr_indexing.iteration.iter_chunk_reads(partition)` to
 get one bounding crop per touched chunk. Unit-stride runs remain grouped
 by axis without expanding indices. Apply each crop to its chunk and

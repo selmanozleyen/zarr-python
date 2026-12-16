@@ -174,7 +174,7 @@ from zarr_indexing.chunk_resolution import (
 from zarr_indexing.domain import IndexDomain
 from zarr_indexing.errors import BoundsCheckError
 from zarr_indexing.grid import DimensionGrid, FixedDimension, dimension_grids_from_chunks
-from zarr_indexing.intervals import index_extremes
+from zarr_indexing.intervals import Intervals, index_extremes
 from zarr_indexing.output_map import ArrayMap, ConstantMap, DimensionMap
 from zarr_indexing.reader import (
     ReadContext,
@@ -1227,6 +1227,8 @@ class LazyArray:
             axis = names.index(name)
             if isinstance(wanted, slice):
                 rest[axis] = wanted
+            elif isinstance(wanted, Intervals):
+                raise IndexError("Use .oindex with Intervals and positional bounds")
             elif is_bool_scalar(wanted):
                 raise IndexError(f"dimension {name!r} takes a boolean array, not a boolean scalar")
             elif np.ndim(wanted) == 0:

@@ -3991,14 +3991,7 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         # Partition by storage chunk so the codec can coalesce reads within a shard.
         grid = self._chunk_grid
         chunks = grid.chunk_shape if grid.is_regular else grid.chunk_sizes
-        if hasattr(LazyArray, "from_zarr"):
-            view: LazyArray = LazyArray.from_zarr(self, chunks=chunks)
-            return view
-
-        # 0.3.0 discovers partitions through the array-like source's chunks.
-        from zarr.experimental.lazy import _ChunkedSource
-
-        return LazyArray(_ChunkedSource(self, chunks))
+        return LazyArray.from_zarr(self, chunks=chunks)
 
     def resize(self, new_shape: ShapeLike) -> None:
         """

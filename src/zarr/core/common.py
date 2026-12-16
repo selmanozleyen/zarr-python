@@ -164,36 +164,44 @@ async def concurrent_foreach[T: tuple[Any, ...]](
     same event-loop iteration, the exception raised is the one from the
     lowest-numbered worker and the `BaseExceptionGroup` holding every failure
     is attached as its `__cause__`, so nothing is lost from tracebacks and
-    logs. Cancellation of the caller propagates as `CancelledError`.
+    logs. Cancellation of the caller or an individual operation propagates
+    as `CancelledError`.
     """
     if limit < 1:
         raise ValueError(f"limit must be at least 1, got {limit}")
     shared = iter(items)
+    workers: list[asyncio.Task[None]] = []
     failed = False
 
     async def worker() -> None:
         nonlocal failed
         # `next()` on the shared iterator is synchronous, so workers never
         # re-enter it: a worker only yields to the loop while awaiting `func`.
-        while not failed:
-            try:
-                item = next(shared)
-            except StopIteration:
-                return
-            try:
+        try:
+            while not failed:
+                item = next(shared, None)
+                if item is None:
+                    return
                 await func(*item)
-            except BaseException:
-                failed = True
-                raise
+        except BaseException as exc:
+            # TaskGroup treats a cancelled child as a normal exit. Stop its
+            # siblings too so a partially processed batch cannot succeed.
+            if not failed and isinstance(exc, asyncio.CancelledError):
+                for task in workers:
+                    if task is not asyncio.current_task() and not task.cancelling():
+                        task.cancel()
+            failed = True
+            raise
 
     try:
         async with asyncio.TaskGroup() as tg:
-            for _ in range(limit):
-                tg.create_task(worker())
+            workers.extend(tg.create_task(worker()) for _ in range(limit))
     except BaseExceptionGroup as eg:
         if len(eg.exceptions) == 1:
             raise eg.exceptions[0] from None
         raise eg.exceptions[0] from eg
+    if failed:
+        raise asyncio.CancelledError
 
 
 def enum_names[E: Enum](enum: type[E]) -> Iterator[str]:
