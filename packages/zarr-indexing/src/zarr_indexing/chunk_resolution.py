@@ -24,7 +24,7 @@ so each axis is resolved once against its grid into a table:
 - `IndexedSet` — an orthogonal `ArrayMap` axis: its coordinates grouped by
   chunk in CSR form, with the request positions they fill.
 - `IntervalSet` — an `ArrayMap` built from `Intervals`: the intervals split at
-  chunk boundaries, in O(intervals + pieces) rather than per index.
+  chunk boundaries, sorted and grouped using storage proportional to the pieces.
 - `JointSet` — one connected index-array component. Arrays sharing input
   axes are grouped together; independent components remain separate tables.
 
@@ -799,18 +799,20 @@ def _group_by_key(
 def _interval_set(out_dim: int, m: IntervalArrayMap, dg: DimensionGridLike) -> IntervalSet:
     lengths = m.intervals.hi - m.intervals.lo
     starts = checked_affine(m.offset, 1, m.intervals.lo)
-    stops = checked_affine(m.offset, 1, m.intervals.hi)
+    # Exclusive endpoints can exceed intp even when every selected coordinate fits.
+    last = checked_affine(m.offset, 1, m.intervals.hi - 1)
     position = np.cumsum(lengths) - lengths
-    _check_extremes(dg, int(starts.min()), int((stops - 1).max()))
+    _check_extremes(dg, int(starts.min()), int(last.max()))
     first = dg.indices_to_chunks(starts)
-    count = dg.indices_to_chunks(stops - 1) - first + 1
+    count = dg.indices_to_chunks(last) - first + 1
     # One piece per (interval, chunk it crosses), in request order.
     interval = np.repeat(np.arange(starts.size, dtype=np.intp), count)
-    unique, inverse = np.unique(concat_ranges(first, first + count), return_inverse=True)
+    within = np.arange(interval.size, dtype=np.intp) - (np.cumsum(count) - count)[interval]
+    unique, inverse = np.unique(first[interval] + within, return_inverse=True)
     unique_start, unique_extent = _chunk_bounds(dg, np.asarray(unique, dtype=np.intp))
     c_start = unique_start[inverse]
     lo = np.maximum(starts[interval], c_start)
-    hi = np.minimum(stops[interval], c_start + unique_extent[inverse])
+    hi = np.minimum(last[interval], c_start + (unique_extent[inverse] - 1))
     order = np.argsort(inverse, kind="stable")
     counts = np.bincount(inverse, minlength=unique.size)
     return IntervalSet(
@@ -821,8 +823,8 @@ def _interval_set(out_dim: int, m: IntervalArrayMap, dg: DimensionGridLike) -> I
         chunk_extent=unique_extent,
         pointer=np.concatenate([[0], np.cumsum(counts)]).astype(np.intp),
         local_start=(lo - c_start)[order],
-        extent=(hi - lo)[order],
-        origin=(position[interval] + lo - starts[interval])[order],
+        extent=(hi - lo + 1)[order],
+        origin=(position[interval] + (lo - starts[interval]))[order],
     )
 
 

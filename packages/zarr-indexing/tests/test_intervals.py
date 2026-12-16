@@ -406,16 +406,17 @@ def test_read_boxes_for_repeated_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     np.testing.assert_array_equal(out, data[np.ix_(idx, idx)])
 
 
-@pytest.mark.parametrize("literal", [False, True])
-def test_integer_axis_keeps_chunk_reads_compact(
-    monkeypatch: pytest.MonkeyPatch, literal: bool
-) -> None:
+@pytest.mark.parametrize("mode", ["literal", "positional", "mixed"])
+def test_integer_axis_keeps_chunk_reads_compact(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     data = np.arange(3 * 20 * 2).reshape(3, 20, 2)
     runs = Intervals([11, 1, 11], [15, 5, 15])
     view = LazyArray.from_numpy(data).with_parts((2, 20, 2))
-    if literal:
+    if mode == "literal":
         transform = IndexTransform.from_shape(data.shape).oindex[2, runs, 1]
         selected = view[transform]
+    elif mode == "mixed":
+        selected = view.oindex[2, runs, Intervals([1], [2])]
+        assert selected.shape == (12, 1)
     else:
         selected = view.oindex[2, runs, 1]
     expected = data[2, np.r_[11:15, 1:5, 11:15], 1].reshape(selected.shape)
@@ -425,7 +426,6 @@ def test_integer_axis_keeps_chunk_reads_compact(
     # Neither path should expand the runs into per-cell chunk projections.
     monkeypatch.setattr("zarr_indexing.chunk_resolution._interval_piece", None)
     (read,) = iter_chunk_reads(partition)
-    assert read.runs
     out = np.empty_like(expected)
     read.place(data[2:][read.crop], out)
     np.testing.assert_array_equal(out, expected)
@@ -454,3 +454,15 @@ def test_intervals_drop_indexed_axis_label() -> None:
     expanded = view.oindex[[2, 3, 0, 2, 3], :]
     assert runs.transform.domain.labels == expanded.transform.domain.labels
     np.testing.assert_array_equal(runs.result(), expanded.result())
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 4])
+def test_last_chunk_exclusive_bound_can_exceed_intp(chunk_size: int) -> None:
+    end = int(np.iinfo(np.intp).max) + 1
+    length = min(2, chunk_size)
+    transform = IndexTransform.from_shape((length,)).oindex[Intervals([0], [length])]
+    transform = transform.translate((end - chunk_size,))
+    grids = dimension_grids_from_chunks((chunk_size,), shape=(end,))
+    (projection,) = plan_chunks(transform, grids)
+    assert projection.chunk_transform.domain.shape == (length,)
+    assert projection.coverage == ("full" if chunk_size == length else "partial")
