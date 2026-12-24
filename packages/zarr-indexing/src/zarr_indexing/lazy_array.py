@@ -24,16 +24,14 @@ A `LazyArray` carries a **partitioning** of the array it wraps: a grid of boxes
 that a read is broken into. `parts()` walks those boxes as they fall through the
 view, yielding a [`Partition`](#zarr_indexing.lazy_array.Partition) per box. Its
 paired projection describes the chunk-local read and where its cells land in the
-request; `view` carries that partition's transform. `result()` allocates one
-fresh output buffer, then reads each partition once through the selected reader
-into the final buffer or an owned temporary for fancy placement.
+request. The part view's transform addresses the raw wrapped array while
+the projection retains the chunk-local frame. Each view retains the source's
+partitioning, including views obtained from partitions.
 
-The part view's transform directly addresses its raw wrapped array. The paired
-projection deliberately retains the chunk-local frame. Parent materialization
-passes both in `ReadContext`. Every view retains the source's partitioning and
-plans its own reads, including views obtained from partitions. Calling
-`part.view.result()` therefore supplies the reader with the selected chunk's
-projection as well. Output placement is relative to the view being executed.
+`result()` allocates a fresh output buffer. By default it passes each part to
+`read_into` with both coordinate frames in a `ReadContext`. An optional plan
+executor can fill the whole buffer from one lazy plan.
+Explicitly prepared parts always use the per-part path.
 
 The partitioning is discovered from the wrapped array at construction — first
 `read_chunk_sizes` (zarr's clipped per-axis sizes, sharding-aware), then
@@ -62,8 +60,8 @@ Readers
 Every wrapper carries a reader that owns the backend-specific request. The
 transform answers **which values?** and is independent of the backend; the
 reader answers **how does this backend obtain them?** and must preserve the
-complete transform exactly. Readers do not define indexing semantics,
-partitioning, scheduling, or result ownership. The conservative
+complete transform exactly. The view owns the selection, logical grid and output
+buffer. A separate executor can schedule the reads for that plan. The conservative
 `LazyArray(source)` uses `basic_reader`, which needs only basic slicing.
 `LazyArray.from_numpy(array)` explicitly opts into `numpy_reader` for direct
 NumPy indexing. `with_reader()` replaces the reader without reading or changing
@@ -109,8 +107,8 @@ to those coordinates, and an `IndexTransform` composes onto it. Dimensions with
 labels, read by `from_zarr` or given by `with_dim_names`, match a labeled
 `IndexDomain` key by name, and `select_by_name` takes a region by name. A reversed view
 carries a negative origin, as in TensorStore, because a reversing map traverses
-the source frame backwards. The current main Zarr `Array` does not expose this
-wrapper as an `Array.lazy` attribute; use `LazyArray(array)` explicitly.
+the source frame backwards. Zarr versions with `Array.lazy` can attach a plan
+executor to this wrapper. Use `LazyArray(array)` for the default reader.
 
 Scalar integers drop axes. Non-boolean objects implementing `SupportsIndex`
 are accepted as scalar indices and in slice bounds; `__int__` alone is not enough.
@@ -143,8 +141,8 @@ Dask owns the compute graph.
 
 Ownership
 ---------
-`result()` always allocates fresh system memory before reading through the
-selected reader. A `numpy.ma` source keeps its mask by receiving a masked
+`result()` always allocates fresh system memory for the reader or
+plan executor. A `numpy.ma` source keeps its mask by receiving a masked
 output buffer; other source-specific array types do not survive materializing.
 """
 
@@ -154,7 +152,7 @@ import hashlib
 import json
 import math
 import operator
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol, SupportsIndex, cast
 
@@ -164,16 +162,19 @@ from zarr_indexing._labels import Labels, match_dimensions
 from zarr_indexing._selector import is_bool_scalar
 from zarr_indexing.boundary import (
     SelectionMode,
+    interval_origins,
     normalize_positional_selection,
     split_scalar_axes,
 )
 from zarr_indexing.chunk_resolution import (
+    ChunkPlan,
     ChunkProjection,
     plan_chunks,
 )
 from zarr_indexing.domain import IndexDomain
 from zarr_indexing.errors import BoundsCheckError
 from zarr_indexing.grid import DimensionGrid, FixedDimension, dimension_grids_from_chunks
+from zarr_indexing.intervals import Intervals, index_extremes
 from zarr_indexing.output_map import ArrayMap, ConstantMap, DimensionMap
 from zarr_indexing.reader import (
     ReadContext,
@@ -186,11 +187,13 @@ from zarr_indexing.transform import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Iterator, Mapping
 
     import numpy.typing as npt
 
     SelectFn = Callable[[Any, SelectionMode], "LazyArray"]
+
+type PlanExecutor = Callable[[Any, ChunkPlan, np.ndarray[Any, Any]], None]
 
 __all__ = ["LazyArray", "Partition"]
 
@@ -635,7 +638,7 @@ class LazyArray:
            [ 8, 10]])
     """
 
-    __slots__ = ("_array", "_part_owner", "_parts", "_reader", "_transform")
+    __slots__ = ("_array", "_part_owner", "_parts", "_plan_executor", "_reader", "_transform")
 
     def __init__(self, array: ArrayLike) -> None:
         """Wrap `array` without reading it; parameters are documented on the class.
@@ -659,6 +662,7 @@ class LazyArray:
         self._transform = IndexTransform.from_shape(shape)
         self._parts = _discover_parts(array, shape)
         self._reader = basic_reader
+        self._plan_executor: PlanExecutor | None = None
         self._part_owner = _PartOwner()
 
     @classmethod
@@ -671,15 +675,26 @@ class LazyArray:
         return cls(array).with_reader(numpy_reader)
 
     @classmethod
-    def from_zarr(cls, array: ZarrArrayLike) -> LazyArray:
+    def from_zarr(
+        cls, array: ZarrArrayLike, *, chunks: Sequence[int] | Sequence[Sequence[int]] | None = None
+    ) -> LazyArray:
         """Wrap a Zarr array and name its dimensions as the array does.
 
         The names are `array.metadata.dimension_names`, which Zarr v3 metadata may
         store. Zarr v2 metadata stores none, so a v2 array's view is unnamed until
         `with_dim_names` names it. `array` must have the `metadata` attribute that
         Zarr-Python 3 arrays have. This package does not import Zarr.
+
+        Pass a regular chunk shape or per-axis sizes as `chunks` to skip
+        partition discovery. A regular shape needs only one integer per axis,
+        even when the array has millions of chunks.
         """
-        return cls(array).with_dim_names(getattr(array.metadata, "dimension_names", None))
+        names = getattr(array.metadata, "dimension_names", None)
+        if chunks is None:
+            return cls(array).with_dim_names(names)
+        transform = IndexTransform.from_shape(array.shape)
+        grids = dimension_grids_from_chunks(chunks, array.shape)
+        return cls._derive(array, transform, grids, basic_reader).with_dim_names(names)
 
     @classmethod
     def _derive(
@@ -688,6 +703,7 @@ class LazyArray:
         transform: IndexTransform,
         parts: tuple[DimensionGrid, ...] | None,
         reader: Reader,
+        plan_executor: PlanExecutor | None = None,
     ) -> LazyArray:
         """Build a wrapper sharing `array` but carrying a new transform or partitioning."""
         view = cls.__new__(cls)
@@ -698,8 +714,14 @@ class LazyArray:
         view._transform = transform
         view._parts = parts
         view._reader = reader
+        view._plan_executor = plan_executor
         view._part_owner = _PartOwner()
         return view
+
+    def _with_transform(self, transform: IndexTransform) -> LazyArray:
+        return LazyArray._derive(
+            self._array, transform, self._parts, self._reader, self.plan_executor
+        )
 
     @property
     def _base_shape(self) -> tuple[int, ...]:
@@ -766,19 +788,34 @@ class LazyArray:
 
     @property
     def reader(self) -> Reader:
-        """The backend adapter used when this view materializes."""
+        """The backend adapter used for individual partitions."""
         return self._reader
 
     def with_reader(self, reader: Reader) -> LazyArray:
-        """Return the same metadata view resolved through `reader`."""
+        """Read each part through `reader`, clearing any whole-plan executor."""
         if not callable(getattr(reader, "read_into", None)):
             raise TypeError(f"reader.read_into must be callable, got {type(reader).__name__}")
-        return LazyArray._derive(
-            self._array,
-            self._transform,
-            self._parts,
-            reader,
-        )
+        return LazyArray._derive(self._array, self._transform, self._parts, reader)
+
+    @property
+    def plan_executor(self) -> PlanExecutor | None:
+        """The callable used for ordinary whole-view reads, if set."""
+        # Views pickled before plan execution was introduced lack this slot.
+        return getattr(self, "_plan_executor", None)
+
+    def with_plan_executor(self, executor: PlanExecutor) -> LazyArray:
+        """Return a view that delegates a nonempty result to `executor(source, plan, out)`.
+
+        The executor receives a lazy `ChunkPlan` in the view's domain. Fill the
+        zero-based result buffer in place and return None. Passing prepared
+        parts to `result()` still uses the per-part reader. Calling
+        `with_reader()` clears the executor. Derived views can call the same
+        executor concurrently. Preserve values, order and dtype, and do not
+        retain the output.
+        """
+        if not callable(executor):
+            raise TypeError("plan executor must be callable")
+        return LazyArray._derive(self._array, self._transform, self._parts, self._reader, executor)
 
     def with_dim_names(
         self, dim_names: list[str] | list[str | None] | tuple[str | None, ...] | None
@@ -802,7 +839,7 @@ class LazyArray:
         domain = self._transform.domain
         domain = replace(domain, labels=cast("Labels", dim_names))
         transform = replace(self._transform, domain=domain)
-        return LazyArray._derive(self._array, transform, self._parts, self._reader)
+        return self._with_transform(transform)
 
     # -- shape of the selection ---------------------------------------------
 
@@ -878,8 +915,8 @@ class LazyArray:
                 last = m.offset + m.stride * (domain.exclusive_max[d] - 1)
                 bounds.append((min(first, last), max(first, last) + 1))
             else:
-                coords = m.offset + m.stride * m.index_array
-                bounds.append((int(coords.min()), int(coords.max()) + 1))
+                ends = [m.offset + m.stride * e for e in index_extremes(m)]
+                bounds.append((min(ends), max(ends) + 1))
         return tuple(bounds)
 
     def strides(self) -> tuple[int, ...] | None:
@@ -1029,8 +1066,8 @@ class LazyArray:
     def unpartitioned(self) -> LazyArray:
         """Return the same view, read in one pass.
 
-        The source is treated as a single grid cell. Nonempty reads still pass
-        its projection to the reader; empty reads make no reader calls.
+        The logical grid contains a single cell. An executor may still
+        fetch multiple physical chunks. Empty reads make no reader calls.
 
         Returns
         -------
@@ -1040,7 +1077,14 @@ class LazyArray:
         return self._with_grids(None)
 
     def _with_grids(self, grids: tuple[DimensionGrid, ...] | None) -> LazyArray:
-        return LazyArray._derive(self._array, self._transform, grids, self._reader)
+        return LazyArray._derive(
+            self._array, self._transform, grids, self._reader, self.plan_executor
+        )
+
+    def _chunk_plan(self) -> ChunkPlan:
+        """Plan this selection lazily on the same grid as parts()."""
+        grids = self._parts if self._parts is not None else _whole_array_grids(self._base_shape)
+        return plan_chunks(self._transform, grids)
 
     def parts(self) -> Iterator[Partition]:
         """Iterate the base partitioning, projected through this view.
@@ -1072,9 +1116,8 @@ class LazyArray:
         >>> (part.base_coords, part.view.shape, part.is_complete)
         ((0, 0), (2, 1), False)
         """
-        grids = self._parts if self._parts is not None else _whole_array_grids(self._base_shape)
         to_buffer = tuple(-o for o in self._transform.domain.inclusive_min)
-        for planned in plan_chunks(self._transform, grids):
+        for planned in self._chunk_plan():
             domain = planned.chunk_domain
             part_transform = planned.chunk_transform.translate(domain.inclusive_min)
             placement = _pure_translation(planned.cell_transform)
@@ -1091,7 +1134,7 @@ class LazyArray:
             yield Partition(
                 projection=projection,
                 box=tuple(zip(domain.inclusive_min, domain.exclusive_max, strict=True)),
-                view=LazyArray._derive(self._array, part_transform, self._parts, self._reader),
+                view=self._with_transform(part_transform),
                 out_selection=_partition_out_selection(projection.cell_transform),
                 _owner=self._part_owner,
             )
@@ -1116,6 +1159,12 @@ class LazyArray:
             scalar_selection, selection = split_scalar_axes(selection, transform.domain, mode)
             if scalar_selection is not None:
                 transform = transform.select(scalar_selection, "basic")
+        # A valid final coordinate can have an exclusive end outside intp.
+        # Move the origin into the affine map before shifting interval bounds.
+        if mode == "orthogonal" and any(transform.domain.inclusive_min):
+            origins = interval_origins(selection, transform.domain)
+            if origins != transform.domain.inclusive_min:
+                transform = transform.translate_domain_to(origins)
         literal = normalize_positional_selection(selection, transform.domain, mode)
         if mode == "basic":
             # IndexTransform's basic path includes NumPy's `None`/newaxis.
@@ -1124,7 +1173,7 @@ class LazyArray:
             composed = transform[literal]
         else:
             composed = transform.select(literal, mode)
-        return LazyArray._derive(self._array, composed, self._parts, self._reader)
+        return self._with_transform(composed)
 
     def __getitem__(self, selection: Any) -> LazyArray:
         """Build a view without reading source values.
@@ -1171,9 +1220,7 @@ class LazyArray:
                     f"[{own.inclusive_min[axis]}, {own.exclusive_max[axis]})"
                 )
             literal[axis] = slice(lo, hi)
-        restricted = LazyArray._derive(
-            self._array, self._transform[tuple(literal)], self._parts, self._reader
-        )
+        restricted = self._with_transform(self._transform[tuple(literal)])
         if own.labels is None and domain.labels is not None:
             # An unlabeled view takes the key's labels, as in TensorStore.
             return restricted.with_dim_names(domain.labels)
@@ -1181,9 +1228,7 @@ class LazyArray:
 
     def _select_transform(self, transform: IndexTransform) -> LazyArray:
         """Compose a literal transform onto the view, as TensorStore's `store[transform]`."""
-        return LazyArray._derive(
-            self._array, transform.compose(self._transform), self._parts, self._reader
-        )
+        return self._with_transform(transform.compose(self._transform))
 
     def select_by_name(self, region: Mapping[str, int | slice | npt.ArrayLike]) -> LazyArray:
         """Build a view of a region given by dimension name, without reading source values.
@@ -1215,6 +1260,8 @@ class LazyArray:
             axis = names.index(name)
             if isinstance(wanted, slice):
                 rest[axis] = wanted
+            elif isinstance(wanted, Intervals):
+                raise IndexError("Use .oindex with Intervals and positional bounds")
             elif is_bool_scalar(wanted):
                 raise IndexError(f"dimension {name!r} takes a boolean array, not a boolean scalar")
             elif np.ndim(wanted) == 0:
@@ -1229,7 +1276,7 @@ class LazyArray:
         transform = self._transform
         if any(isinstance(wanted, np.ndarray) for wanted in gathered):
             transform = transform.select(tuple(gathered), "orthogonal")
-        view = LazyArray._derive(self._array, transform, self._parts, self._reader)
+        view = self._with_transform(transform)
 
         low, high = list(transform.domain.inclusive_min), list(transform.domain.exclusive_max)
         cut: list[int | slice] = [slice(None)] * self.ndim
@@ -1283,11 +1330,12 @@ class LazyArray:
     def result(self, *, parts: Sequence[Partition] | None = None) -> Any:
         """Materialize this view.
 
-        Every result starts as a fresh system-memory buffer. Each touched
+        Every result starts as a fresh system-memory buffer. A plan executor fills
+        a nonempty result in one call when `parts` is omitted. Otherwise each touched
         partition is read through the selected reader directly into its
         rectangular destination, or into an owned dense temporary before fancy
         placement. Empty views allocate without reading the source.
-        Every reader call includes a chunk projection, even when the source is
+        Every per-part call includes a chunk projection, even when the source is
         treated as a single grid cell by `unpartitioned()`.
 
         Parameters
@@ -1329,6 +1377,13 @@ class LazyArray:
         out = self._output_buffer(out_shape)
         size = math.prod(out_shape)
         if size == 0:
+            return out
+
+        executor = self.plan_executor
+        if prepared_parts is None and executor is not None:
+            returned = executor(self._array, self._chunk_plan(), out)
+            if returned is not None:
+                raise TypeError("plan executor must return None")
             return out
 
         written = 0
@@ -1415,8 +1470,9 @@ class LazyArray:
         Dask tokenizes the wrapped source using its normal dispatch and
         determinism policy. This may read or hash source values. Dask is
         imported only when this method is called and is otherwise optional.
-        The reader and partitioning are omitted because they must preserve
-        values. Mutating a source does not update keys in existing Dask graphs.
+        The reader, plan executor and partitioning must preserve values, so
+        the token omits them. Mutating a source does not update keys in
+        existing Dask graphs.
         """
         from dask.base import tokenize  # pyright: ignore[reportMissingImports]
 
