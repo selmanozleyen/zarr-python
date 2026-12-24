@@ -148,7 +148,18 @@ async def concurrent_map[T: tuple[Any, ...], V](
     func: Callable[..., Awaitable[V]],
     limit: int | None = None,
 ) -> list[V]:
-    return await asyncio.gather(*concurrent_iter(items, func, limit))
+    """Return results in input order, draining sibling tasks on failure or cancellation."""
+    tasks = concurrent_iter(items, func, limit)
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        # gather propagates the first failure while other tasks may still be
+        # decoding or writing into buffers owned by the caller.
+        for task in tasks:
+            if not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def concurrent_foreach[T: tuple[Any, ...]](

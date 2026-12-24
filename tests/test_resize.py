@@ -138,14 +138,15 @@ async def test_resize_keeps_retained_chunk_bytes(
     np.testing.assert_array_equal(await array.getitem(overlap), data[overlap])
 
 
-async def test_resize_delete_failure_preserves_metadata() -> None:
+@pytest.mark.parametrize("error", [OSError("delete failed"), asyncio.CancelledError()])
+async def test_resize_delete_failure_preserves_metadata(error: BaseException) -> None:
     store = MemoryStore()
     array = await create_array(store, shape=(4,), chunks=(1,), dtype="uint8")
     metadata_before = await store.get("zarr.json", default_buffer_prototype())
     grid_before = array._chunk_grid
     with (
-        mock.patch.object(store, "delete", side_effect=OSError("delete failed")),
-        pytest.raises(OSError, match="delete failed"),
+        mock.patch.object(store, "delete", side_effect=error),
+        pytest.raises(type(error)),
     ):
         await array.resize((0,))
     metadata_after = await store.get("zarr.json", default_buffer_prototype())
