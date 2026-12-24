@@ -44,6 +44,7 @@ from zarr.core.buffer.cpu import buffer_prototype as cpu_buffer_prototype
 from zarr.core.chunk_grids import (
     SHARDED_INNER_CHUNK_MAX_BYTES,
     ChunkGrid,
+    DimensionGrid,
     _is_auto,
     _is_keep,
     guess_chunks,
@@ -165,12 +166,14 @@ if TYPE_CHECKING:
     from typing import Self
 
     import numpy.typing as npt
+    from zarr_indexing import LazyArray
 
     from zarr.abc.codec import CodecPipeline
     from zarr.abc.store import Store
     from zarr.codecs.sharding import IndexLocation, ShardingCodec
     from zarr.core.buffer import Buffer
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar
+    from zarr.experimental.lazy import AsyncLazyArray
     from zarr.storage import StoreLike
     from zarr.types import AnyArray, AnyAsyncArray, ArrayV2, ArrayV3, AsyncArrayV2, AsyncArrayV3
 
@@ -1748,6 +1751,15 @@ class AsyncArray[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         [set_mask_selection][zarr.Array.set_mask_selection] for documentation and examples."""
         return AsyncVIndex(self)
 
+    @property
+    def lazy(self) -> AsyncLazyArray:
+        """Experimental: compose a read without I/O. Use `await view.result()`."""
+        from zarr.experimental.lazy import AsyncLazyArray
+
+        if type(self) is not AsyncArray:
+            raise TypeError("AsyncArray subclasses must provide their own lazy accessor")
+        return AsyncLazyArray(Array(self).lazy)
+
     async def resize(self, new_shape: ShapeLike, delete_outside_chunks: bool = True) -> None:
         """
         Asynchronously resize the array to a new shape.
@@ -1960,6 +1972,11 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
     def _chunk_grid(self) -> ChunkGrid:
         """The chunk grid for this array, bound to the array's shape."""
         return self.async_array._chunk_grid
+
+    @property
+    def _write_chunk_grids(self) -> tuple[DimensionGrid, ...]:
+        """Compact physical grid for scatter writes from zarr-indexing."""
+        return self._chunk_grid.dimensions
 
     @classmethod
     def _create(
@@ -3959,6 +3976,22 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         [set_block_selection][zarr.Array.set_block_selection] for documentation and
         examples."""
         return BlockIndex(self)
+
+    @property
+    def lazy(self) -> LazyArray:
+        """Experimental: a `zarr_indexing.LazyArray` view with deferred reads.
+
+        See [lazy indexing](../../user-guide/experimental.md#lazy-indexing-with-arraylazy).
+        """
+        from zarr.experimental.lazy import _execute_plan, _lazy_array_type
+
+        LazyArray = _lazy_array_type()
+        # Partition by storage chunk so the codec can coalesce reads within a shard.
+        view = LazyArray.from_zarr(self, grids=self._chunk_grid.dimensions)
+        # Subclasses may implement indexing that raw storage reads would bypass.
+        if type(self) is Array and type(self.async_array) is AsyncArray:
+            return view.with_plan_executor(_execute_plan)
+        return view
 
     def resize(self, new_shape: ShapeLike) -> None:
         """
