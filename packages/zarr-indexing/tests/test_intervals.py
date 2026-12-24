@@ -516,3 +516,35 @@ def test_fragmented_intervals_defer_indices_until_placement(
     list(iter_filled([(plan, buf[::2])]))
     np.testing.assert_array_equal(buf[::2], (starts[:, None] + np.arange(2)).ravel())
     np.testing.assert_array_equal(buf[1::2], -1)
+
+
+def test_interval_exclusive_end_above_intp(no_full_list: None) -> None:
+    data = np.arange(12).reshape(2, 3, 2)
+    shift = (0, 7, int(np.iinfo(np.intp).max) - 1)
+    view = LazyArray.from_numpy(data)[
+        IndexTransform.from_shape(data.shape).translate_domain_by(shift)
+    ]
+    selected = view.oindex[1, ..., Intervals([0], [2])]
+    assert selected.transform.domain.inclusive_min == (7, 0)
+    np.testing.assert_array_equal(selected.result(), data[1])
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_fragmented_rows_stay_compact_across_chunks(axis: int, no_full_list: None) -> None:
+    data = np.arange(512 * 64).reshape(512, 64)
+    rows = np.arange(0, 512, 2)[::-1]
+    runs = Intervals(rows, rows + 1)
+    if axis:
+        data = data.T
+        view = LazyArray(data).with_parts((1, 512)).oindex[:, runs]
+    else:
+        view = LazyArray(data).with_parts((512, 1)).oindex[runs, :]
+    plan = plan_chunks(
+        view.transform, dimension_grids_from_chunks((1, 512) if axis else (512, 1), data.shape)
+    )
+    reads = list(iter_chunk_reads(plan.partition()))
+    assert len(reads) == 64
+    assert all(not isinstance(r._placement, IndexTransform) for r in reads)
+    out = np.empty(view.shape, dtype=data.dtype)
+    list(iter_filled([(view, out)]))
+    np.testing.assert_array_equal(out, np.take(data, rows, axis=axis))
