@@ -135,3 +135,73 @@ async def test_cancel_stops_decode_after_current_chunk(monkeypatch: pytest.Monke
             release.set()
         assert await asyncio.to_thread(finished.wait, 5)
         assert calls == 1
+
+
+def test_custom_shard_pipeline_roundtrip() -> None:
+    class Shift(BatchedCodecPipeline):
+        async def write(self, batch_info: Any, value: Any, drop_axes: tuple[int, ...] = ()) -> None:
+            shifted = NDBuffer.from_numpy_array(value.as_numpy_array() + 1)
+            await super().write(batch_info, shifted, drop_axes=drop_axes)
+
+        async def read(self, batch_info: Any, out: Any, drop_axes: tuple[int, ...] = ()) -> Any:
+            result = await super().read(batch_info, out, drop_axes=drop_axes)
+            out.as_numpy_array()[:] -= 1
+            return result
+
+    class CustomShard(ShardingCodec):
+        @property
+        def codec_pipeline(self) -> Shift:
+            return Shift.from_codecs(self.codecs)
+
+    data = np.arange(1, 9)
+    a = zarr.create_array(
+        {},
+        data=data,
+        chunks=(8,),
+        compressors=None,
+        serializer=CustomShard(chunk_shape=(2,), codecs=[BytesCodec()]),
+    )
+    assert_array_equal(a[:], data)
+    assert_array_equal(a[1:4], data[1:4])
+
+
+def test_custom_buffer_stays_on_its_owner_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import get_ident
+
+    class OwnerBuffer(NDBuffer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.owner = get_ident()
+
+        def __setitem__(self, key: Any, value: Any) -> None:
+            assert self.owner == get_ident()
+            super().__setitem__(key, value)
+
+    monkeypatch.setitem(zarr.registry._ndbuffer_registry, "owner", OwnerBuffer)
+    with zarr.config.set({"ndbuffer": "owner"}):
+        data = np.arange(1, 9)
+        a = zarr.create_array({}, data=data, chunks=(2,), shards=(8,), compressors=ZstdCodec())
+        assert_array_equal(a[:], data)
+
+
+@pytest.mark.parametrize("pipeline", ["BatchedCodecPipeline", "FusedCodecPipeline"])
+def test_byteswap_only_requested_window(pipeline: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    data = np.arange(1024, dtype="i8")
+    codec = BytesCodec(endian="big" if sys.byteorder == "little" else "little")
+    sizes = []
+    decode = BytesCodec._decode_sync
+
+    def observe(self: BytesCodec, buf: Any, spec: Any) -> Any:
+        if spec.dtype.to_native_dtype() == data.dtype:
+            sizes.append(len(buf))
+        return decode(self, buf, spec)
+
+    with zarr.config.set({"codec_pipeline.path": f"zarr.core.codec_pipeline.{pipeline}"}):
+        a = zarr.create_array(
+            {}, data=data, chunks=data.shape, shards=data.shape, serializer=codec, compressors=None
+        )
+        monkeypatch.setattr(BytesCodec, "_decode_sync", observe)
+        assert_array_equal(a[42:43], data[42:43])
+        assert sizes == [data.itemsize]

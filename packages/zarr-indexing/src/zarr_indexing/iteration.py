@@ -222,12 +222,15 @@ def _box_drops(partition: GridPartition) -> tuple[int, ...] | None:
 
     # One interval axis can use temporary indices alongside basic slices.
     # For fragmented outer products, keep the general projection path.
-    if (
-        len(runs) > 1
-        and prod(a.extent.size for a in runs) >= 256 * prod(a.chunk.size for a in runs)
-        and prod(int(a.extent.max(initial=0)) for a in runs) <= 32
-    ):
-        return None
+    if len(runs) > 1:
+        rectangles = prod(a.extent.size for a in runs)
+        # Compare average copy size so one long run cannot force a loop over
+        # thousands of tiny rectangles. The products use Python integers.
+        if (
+            rectangles >= 256 * prod(a.chunk.size for a in runs)
+            and prod(int(a.extent.sum()) for a in runs) <= 32 * rectangles
+        ):
+            return None
     return tuple(drop)
 
 

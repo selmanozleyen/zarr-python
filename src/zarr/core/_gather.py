@@ -150,7 +150,7 @@ def _chunk_jobs(
         if sharding is not None:
             crops = (
                 None
-                if sharding._can_decode_whole_chunks
+                if sharding._can_decode_whole_chunks and sharding._partial_inner_codec(spec) is None
                 else {c: _bounding_box(targets) for c, targets in groups.items()}
             )
             read = sharding._chunk_reader(getter, spec, set(groups), crops, parents)

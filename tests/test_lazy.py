@@ -571,3 +571,30 @@ def test_changed_inner_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
         expected = np.arange(8) + 100
         assert_array_equal(a[:], expected)
         assert_array_equal(a.lazy[:].result(), expected)
+
+
+def test_lazy_byteswap_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from zarr.codecs import BytesCodec
+
+    data = np.arange(1024, dtype="i8")
+    a = zarr.create_array(
+        {},
+        data=data,
+        chunks=data.shape,
+        shards=data.shape,
+        serializer=BytesCodec(endian="big" if sys.byteorder == "little" else "little"),
+        compressors=None,
+    )
+    sizes = []
+    decode = BytesCodec._decode_sync
+
+    def observe(self: BytesCodec, buf: Any, spec: Any) -> Any:
+        if spec.dtype.to_native_dtype() == data.dtype:
+            sizes.append(len(buf))
+        return decode(self, buf, spec)
+
+    monkeypatch.setattr(BytesCodec, "_decode_sync", observe)
+    assert_array_equal(a.lazy[42:43].result(), data[42:43])
+    assert sizes == [data.itemsize]
