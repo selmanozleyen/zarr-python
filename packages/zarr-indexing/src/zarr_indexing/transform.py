@@ -41,6 +41,7 @@ from zarr_indexing._selector import as_scalar_index, require_index
 from zarr_indexing.boundary import validate_advanced_selection
 from zarr_indexing.domain import IndexDomain
 from zarr_indexing.errors import BoundsCheckError, VindexInvalidSelectionError
+from zarr_indexing.intervals import IntervalArrayMap, Intervals, slice_intervals
 from zarr_indexing.output_map import (
     ArrayMap,
     ConstantMap,
@@ -133,9 +134,9 @@ class IndexTransform:
                 # JSON may use a lower-rank array that broadcasts against the
                 # domain; `from_json` widens those on the way in,
                 # so the invariant holds for every transform that exists.
-                if m.index_array.ndim != self.domain.ndim:
+                if len(m.shape) != self.domain.ndim:
                     raise ValueError(
-                        f"output[{i}].index_array has {m.index_array.ndim} dims "
+                        f"output[{i}].index_array has {len(m.shape)} dims "
                         f"but input domain has {self.domain.ndim} dims"
                     )
                 # Every axis is either the domain's extent or a singleton it
@@ -145,7 +146,7 @@ class IndexTransform:
                 bad = [
                     (axis, size, extent)
                     for axis, (size, extent) in enumerate(
-                        zip(m.index_array.shape, self.domain.shape, strict=True)
+                        zip(m.shape, self.domain.shape, strict=True)
                     )
                     if size not in (1, extent)
                 ]
@@ -154,7 +155,7 @@ class IndexTransform:
                     raise ValueError(
                         f"output[{i}].index_array has {size} entries on axis {axis}, "
                         f"which is neither 1 nor the domain's extent of {extent} "
-                        f"(index_array shape {m.index_array.shape}, "
+                        f"(index_array shape {m.shape}, "
                         f"domain shape {self.domain.shape})"
                     )
 
@@ -487,9 +488,9 @@ class IndexTransform:
                     parts.append(f"[{start}, {stop}) step {m.stride}")
             else:
                 # m: ArrayMap (OutputIndexMap = ConstantMap | DimensionMap | ArrayMap)
-                storage = m.offset + m.stride * m.index_array
-                n = int(storage.size)  # .size, not len(): index_array may be 0-d
+                n = math.prod(m.shape)  # not len(): index_array may be 0-d
                 if n <= 5:
+                    storage = m.offset + m.stride * m.index_array
                     vals = ", ".join(str(int(v)) for v in storage.ravel())
                     parts.append("{" + vals + "}")
                 else:
@@ -505,7 +506,7 @@ class IndexTransform:
                 maps.append(f"out[{i}] = {m.offset} + {m.stride} * in[{m.input_dimension}]")
             else:
                 # m: ArrayMap (OutputIndexMap = ConstantMap | DimensionMap | ArrayMap)
-                maps.append(f"out[{i}] = {m.offset} + {m.stride} * arr{m.index_array.shape}[in]")
+                maps.append(f"out[{i}] = {m.offset} + {m.stride} * arr{m.shape}[in]")
         maps_str = ", ".join(maps)
         return f"IndexTransform(domain={self.domain}, {maps_str})"
 
@@ -1511,6 +1512,25 @@ def _apply_basic_indexing(transform: IndexTransform, selection: Any) -> IndexTra
             else:
                 raise RuntimeError(f"unexpected: dimension {d} not handled")
         else:
+            if isinstance(m, IntervalArrayMap):
+                # Basic indexing can also insert or drop axes before the runs.
+                axis = m.axis
+                lo = transform.domain.inclusive_min[axis]
+                if axis in dropped_dims:
+                    run = slice_intervals(m.intervals, dim_int_val[axis] - lo, 1)
+                    new_output.append(array_map_or_constant(run.lo, m.offset, m.stride))
+                    continue
+                start, step, _ = dim_slice_params[axis]
+                if step == 1:
+                    new_axis = old_to_new_dim[axis]
+                    runs = slice_intervals(m.intervals, start - lo, new_domain.shape[new_axis])
+                    if runs.size == 1:
+                        new_output.append(array_map_or_constant(runs.lo, m.offset, m.stride))
+                    else:
+                        new_output.append(
+                            IntervalArrayMap(runs, new_axis, new_dim_idx, m.offset, m.stride)
+                        )
+                    continue
             # m: ArrayMap (OutputIndexMap = ConstantMap | DimensionMap | ArrayMap).
             # A result narrowed to a single coordinate collapses to the
             # ConstantMap it equals — whether an integer consumed the dependency
@@ -1549,8 +1569,8 @@ class _OIndexHelper:
 
 def _normalize_oindex_selection(
     selection: Any, ndim: int
-) -> tuple[np.ndarray[Any, np.dtype[np.intp]] | slice, ...]:
-    """Normalize an oindex selection: arrays, slices, booleans, integers."""
+) -> tuple[np.ndarray[Any, np.dtype[np.intp]] | Intervals | slice, ...]:
+    """Normalize an oindex selection: arrays, slices, booleans, integers, `Intervals`."""
     if not isinstance(selection, tuple):
         selection = (selection,)
 
@@ -1559,7 +1579,7 @@ def _normalize_oindex_selection(
     n_ellipsis = 1 if has_ellipsis else 0
     n_real = len(selection) - n_ellipsis
 
-    result: list[np.ndarray[Any, np.dtype[np.intp]] | slice] = []
+    result: list[np.ndarray[Any, np.dtype[np.intp]] | Intervals | slice] = []
     for sel in selection:
         if sel is Ellipsis:
             num_missing = ndim - n_real
@@ -1615,24 +1635,26 @@ def _apply_oindex(transform: IndexTransform, selection: Any) -> IndexTransform:
     old_to_new_dim: dict[int, int] = {}
 
     # Info per old dim
-    dim_array: dict[int, np.ndarray[Any, np.dtype[np.intp]]] = {}
+    dim_array: dict[int, np.ndarray[Any, np.dtype[np.intp]] | Intervals] = {}
     dim_slice_params: dict[int, tuple[int, int, int]] = {}
 
     for old_dim, sel in enumerate(normalized):
-        if isinstance(sel, np.ndarray):
+        if isinstance(sel, (np.ndarray, Intervals)):
             lo = transform.domain.inclusive_min[old_dim]
             hi = transform.domain.exclusive_max[old_dim]
             # Index-array values are literal domain coordinates; the fancy dim
             # they create gets a fresh zero-origin [0, n) domain (TensorStore).
-            _check_array_in_bounds(sel, lo, hi)
+            # Each interval is non-empty, so the ends bound the indices.
+            ends = np.concatenate([sel.lo, sel.hi - 1]) if isinstance(sel, Intervals) else sel
+            _check_array_in_bounds(ends, lo, hi)
             dim_array[old_dim] = sel
             new_inclusive_min.append(0)
-            new_exclusive_max.append(len(sel))
+            new_exclusive_max.append(sel.size if isinstance(sel, Intervals) else len(sel))
             old_to_new_dim[old_dim] = new_dim_idx
             new_dim_idx += 1
         else:
             # sel: slice (_normalize_oindex_selection returns
-            # tuple[np.ndarray | slice, ...])
+            # tuple[np.ndarray | Intervals | slice, ...])
             lo = transform.domain.inclusive_min[old_dim]
             hi = transform.domain.exclusive_max[old_dim]
             start, step, origin, size = _resolve_slice_ts(sel, old_dim, lo, hi)
@@ -1647,7 +1669,7 @@ def _apply_oindex(transform: IndexTransform, selection: Any) -> IndexTransform:
         exclusive_max=tuple(new_exclusive_max),
         labels=carried_labels(
             transform.domain.labels,
-            [None if isinstance(sel, np.ndarray) else d for d, sel in enumerate(normalized)],
+            [d if isinstance(sel, slice) else None for d, sel in enumerate(normalized)],
         ),
     )
 
@@ -1664,7 +1686,15 @@ def _apply_oindex(transform: IndexTransform, selection: Any) -> IndexTransform:
                 # dependency axis is readable from the shape. A single-entry
                 # selection holds one coordinate and collapses to the
                 # ConstantMap it equals; its length-1 axis stays in the domain.
-                full_arr = _reshape_to_axis(dim_array[d], new_axis, new_dim_idx)
+                selected = dim_array[d]
+                if isinstance(selected, Intervals):
+                    if selected.size > 1:
+                        new_output.append(
+                            IntervalArrayMap(selected, new_axis, new_dim_idx, m.offset, m.stride)
+                        )
+                        continue
+                    selected = selected.indices()
+                full_arr = _reshape_to_axis(selected, new_axis, new_dim_idx)
                 new_output.append(array_map_or_constant(full_arr, offset=m.offset, stride=m.stride))
             elif d in dim_slice_params:
                 start, step, origin = dim_slice_params[d]
@@ -1996,7 +2026,7 @@ def _validate_array_selection(selection: Any, shape: tuple[int, ...], mode: str)
                     f"(single Boolean array) are supported; got {selection!r}"
                 )
             continue
-        if sel is Ellipsis or as_scalar_index(sel) is not None:
+        if sel is Ellipsis or isinstance(sel, Intervals) or as_scalar_index(sel) is not None:
             continue
         if isinstance(sel, (list, np.ndarray)):
             if mode == "orthogonal":
