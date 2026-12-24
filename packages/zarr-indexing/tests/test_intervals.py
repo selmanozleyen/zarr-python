@@ -561,3 +561,15 @@ def test_one_axis_streams_chunk_rows() -> None:
         reads = iter_chunk_reads(partition)
         assert next(reads).chunk_coords == (0,)
         assert make_row.call_count == 1
+
+
+def test_interval_in_chunk_extending_beyond_intp() -> None:
+    end = int(np.iinfo(np.intp).max) + 1
+    grids = dimension_grids_from_chunks((3,), shape=(end + 1,))
+    view = IndexTransform.from_shape((4,)).oindex[Intervals([2, 0], [4, 1])]
+    plan = plan_chunks(view.translate((end - 4,)), grids)
+    out = np.full(3, -1)
+    for read in iter_chunk_reads(plan.partition()):
+        start = grids[0].chunk_offset(read.chunk_coords[0]) - (end - 4)
+        read.place(np.arange(start, start + 3)[read.crop], out)
+    np.testing.assert_array_equal(out, [2, 3, 0])
