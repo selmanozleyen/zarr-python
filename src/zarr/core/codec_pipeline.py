@@ -14,6 +14,7 @@ from zarr.abc.codec import (
     ArrayBytesCodec,
     ArrayBytesCodecPartialDecodeMixin,
     ArrayBytesCodecPartialEncodeMixin,
+    BaseCodec,
     BytesBytesCodec,
     Codec,
     CodecPipeline,
@@ -1374,3 +1375,41 @@ class FusedCodecPipeline(CodecPipeline):
 
 
 register_pipeline(FusedCodecPipeline)
+
+
+def _gather_decoder(pipeline: CodecPipeline) -> ArrayBytesCodec | AsyncChunkTransform | None:
+    """Use single-chunk decoding only when it preserves pipeline and codec overrides."""
+    if type(pipeline) is BatchedCodecPipeline or type(pipeline) is FusedCodecPipeline:
+        if pipeline.supports_partial_decode:
+            return pipeline.array_bytes_codec
+        if all(type(c).decode is BaseCodec.decode for c in pipeline):
+            return AsyncChunkTransform(codecs=tuple(pipeline))
+    return None
+
+
+async def _read_gather_block(
+    pipeline: CodecPipeline,
+    decoder: ArrayBytesCodec | AsyncChunkTransform | None,
+    getter: ByteGetter,
+    spec: ArraySpec,
+    box: tuple[slice, ...],
+) -> NDBuffer | None:
+    """Decode a bounding crop, respecting custom pipeline and codec overrides."""
+    from zarr.codecs.bytes import BytesCodec
+
+    prototype = spec.prototype
+    if isinstance(decoder, AsyncChunkTransform):
+        buf = await getter.get(prototype=prototype)
+        return None if buf is None else (await decoder.decode_chunk(buf, spec))[box]
+    if type(decoder) is BytesCodec:
+        return await decoder._decode_partial_single(getter, box, spec)
+    shape = tuple(s.stop - s.start for s in box)
+    block = prototype.nd_buffer.empty(
+        shape=shape, dtype=spec.dtype.to_native_dtype(), order=spec.order
+    )
+    results = await pipeline.read(
+        [(getter, spec, box, (slice(None),) * len(box), shape == spec.shape)], block
+    )
+    if not spec.config.read_missing_chunks and results and results[0]["status"] == "missing":
+        return None
+    return block

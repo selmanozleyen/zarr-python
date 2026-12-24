@@ -154,13 +154,18 @@ docs = [
     "astroid==4.4.1",
     "pytest==9.2.0",
 ]
+lazy-test = ["zarr-indexing"]
 dev = [
+    {include-group = "lazy-test"},
     {include-group = "test"},
     {include-group = "remote-tests"},
     {include-group = "docs"},
     "universal-pathlib",
     "mypy==2.4.1",
 ]
+
+[tool.uv.sources]
+zarr-indexing = { path = "packages/zarr-indexing", editable = true }
 
 [tool.uv]
 # numpydoc declares a dependency on sphinx for its Sphinx extension, but we only use its

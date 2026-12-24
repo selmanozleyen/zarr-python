@@ -3594,6 +3594,7 @@ dev = [
     { name = "towncrier" },
     { name = "universal-pathlib" },
     { name = "uv" },
+    { name = "zarr-indexing" },
 ]
 docs = [
     { name = "astroid" },
@@ -3610,6 +3611,9 @@ docs = [
     { name = "ruff" },
     { name = "s3fs" },
     { name = "towncrier" },
+]
+lazy-test = [
+    { name = "zarr-indexing" },
 ]
 release = [
     { name = "towncrier" },
@@ -3698,6 +3702,7 @@ dev = [
     { name = "towncrier", specifier = "==26.9.0" },
     { name = "universal-pathlib" },
     { name = "uv", specifier = "==0.13.13" },
+    { name = "zarr-indexing", editable = "packages/zarr-indexing" },
 ]
 docs = [
     { name = "astroid", specifier = "==4.4.1" },
@@ -3715,6 +3720,7 @@ docs = [
     { name = "s3fs", specifier = ">=2023.10.0" },
     { name = "towncrier", specifier = "==26.9.0" },
 ]
+lazy-test = [{ name = "zarr-indexing", editable = "packages/zarr-indexing" }]
 release = [{ name = "towncrier", specifier = "==26.9.0" }]
 remote-tests = [
     { name = "botocore" },
@@ -3747,4 +3753,33 @@ test = [
     { name = "pytest-reportlog", specifier = "==1.0.0" },
     { name = "pytest-xdist", specifier = "==3.8.0" },
     { name = "uv", specifier = "==0.13.13" },
+]
+
+[[package]]
+name = "zarr-indexing"
+source = { editable = "packages/zarr-indexing" }
+dependencies = [
+    { name = "numpy" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "hypothesis", marker = "extra == 'testing'", specifier = ">=6.160.0" },
+    { name = "numpy", specifier = ">=2" },
+]
+provides-extras = ["testing"]
+
+[package.metadata.requires-dev]
+docs = [
+    { name = "griffe-inherited-docstrings", specifier = "==1.1.3" },
+    { name = "mkdocs", specifier = "==1.6.1" },
+    { name = "mkdocs-material", specifier = "==9.7.7" },
+    { name = "mkdocstrings", specifier = "==1.0.6" },
+    { name = "mkdocstrings-python", specifier = "==2.0.8" },
+    { name = "pymdown-extensions", specifier = "==11.0.1" },
+    { name = "ruff", specifier = "==0.16.8" },
+]
+test = [
+    { name = "hypothesis", specifier = ">=6.160.0" },
+    { name = "pytest" },
 ]
