@@ -96,12 +96,11 @@ On many-core nodes a pool sized to `cpu_count` can oversubscribe workloads that 
 `Array.lazy` and `AsyncArray.lazy` compose selections without reading data.
 Use `await` when materializing a view from an `AsyncArray`. Eager `arr[...]`
 is unchanged. Lazy indexing is backed by
-[`zarr-indexing`](https://zarr.readthedocs.io/projects/zarr-indexing/) and is off by default:
+[`zarr-indexing`](https://zarr.readthedocs.io/projects/zarr-indexing/). Install the indexing package alongside Zarr to enable the accessors.
 
 ```bash
 # From a checkout until the indexing changes are released
-uv sync --extra lazy
-export ZARR_EXPERIMENTAL_LAZY_INDEXING=True  # or zarr.config.set({"experimental_lazy_indexing": True})
+uv sync --group lazy-test
 ```
 
 ```python
@@ -114,9 +113,6 @@ view = async_array.lazy[10:20, ::2]
 values = await view[3:5].oindex[:, [0, 4]].result()
 ```
 
-The flag controls access to `.lazy`. Views created while it is enabled remain
-usable after leaving the configuration context.
-
 A synchronous view also supports `numpy.asarray(view)` and writes through on
 assignment. Asynchronous views are read-only. Await the result before using
 NumPy so a conversion cannot trigger synchronous I/O.
@@ -125,7 +121,8 @@ Views follow zarr-indexing's selection rules, which differ from eager indexing:
 
 - `[...]` takes integers and slices only, including negative steps; pass integer arrays through `.oindex`.
 - `.vindex` applies scalar indices first, so `lazy.vindex[0, ..., [1, 2]]` on shape `(2, 3, 4)` has shape `(3, 2)`, not NumPy's `(2, 3)`.
-- Sharded arrays group reads by shard. Widely spaced selections may read intervening inner chunks. On synchronous views use `view.with_parts_per_axis(arr.read_chunk_sizes)` to partition by inner chunk instead.
+- Sharded arrays group reads by shard. The built-in executor plans against inner chunks when the codec supports partial decoding.
+- On synchronous views, `with_parts()` and `unpartitioned()` change the logical grid exposed by `parts()`. Zarr can schedule reads on a different physical grid. Passing `view.result(parts=tuple(view.parts()))` requests per-part execution, which can serialize reads and fetch a storage chunk more than once.
 - A view does not follow a later `resize`; take a new one.
 - The view inherits Zarr v3 dimension names.
 
@@ -148,12 +145,18 @@ x, y = gather([arr.lazy[0:100], arr.lazy[50:150]])
 x, y = await gather_async([async_array.lazy[0:100], async_array.lazy[50:150]])
 ```
 
+For sparse reads within large shards, prefer `gather`. The indexing iterators
+load whole logical parts, which default to shards on `arr.lazy`. Derive the
+selections from a single view so the iterators can share parts. For sparse
+iteration, `base = arr.lazy.with_parts(arr.chunks)` uses inner chunks. This
+can increase requests for dense reads.
+
 A data loader can use `Intervals` to read runs of nonzeros from two CSR
 arrays and rows of a dense array.
 Each writable destination must match its view's shape. Destinations may
 be disjoint regions of a larger batch. Assignment converts to their dtype.
 Pass a sequence even for one view, as in `gather([view])`. Views with a
-custom reader must use `view.result()` so the reader is respected.
+custom reader or plan executor must use `view.result()` to respect that choice.
 
 ```python
 from zarr_indexing import Intervals
@@ -171,7 +174,9 @@ Decoding and dtype conversion may use temporary buffers. If the read fails
 or is cancelled, the destinations may contain partial results.
 
 Independent sources share the configured `async.concurrency` budget for chunk
-workers. Each shard worker can issue multiple byte-range requests through
+workers. Fused pipelines also respect `codec_pipeline.max_workers`. This
+can reduce parallelism when the CPU limit is lower than the I/O limit.
+Each shard worker can issue multiple byte-range requests through
 `Store.get_ranges`, which has its own concurrency and coalescing settings.
 For unit-stride slices and runs, the reader copies rectangular pieces from
 each storage chunk. Other selections may materialize chunk-local indices.
@@ -190,12 +195,14 @@ destination. The pipeline sees that rectangle, which can include gaps.
 
 ### Customizing batched reads
 
-`gather` calls
+When a pipeline overrides the batch method, `gather` calls
 `CodecPipeline.read_gather(array, reads, concurrency=...)` once per source
 with nonempty requests. Each `GatherRead` pairs a lazy plan with a NumPy
 destination. Inspect `read.plan.transform` for the selection or
 `read.partition.sets` for compact storage-grid run tables. The concurrency
-argument gives the source its share of the chunk workers. Delegate
+argument gives the source its share of the chunk workers. Custom batches
+split the budget up front. When all pipelines inherit the default method,
+they share a dynamic pool instead. Delegate
 unsupported batches to
 `await super().read_gather(array, reads, concurrency=concurrency)`.
 

@@ -2,45 +2,40 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import replace
+from functools import partial
+from itertools import batched
+from math import prod
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from zarr.abc.codec import ArrayBytesCodec, BaseCodec
-from zarr.codecs.bytes import BytesCodec
 from zarr.codecs.sharding import ShardingCodec
 from zarr.core.array import _get_chunk_spec
 from zarr.core.buffer import default_buffer_prototype
 from zarr.core.chunk_utils import fill_value_or_default
-from zarr.core.codec_pipeline import AsyncChunkTransform, BatchedCodecPipeline, FusedCodecPipeline
-from zarr.core.common import concurrent_foreach
+from zarr.core.codec_pipeline import FusedCodecPipeline, _gather_decoder, _read_gather_block
 from zarr.errors import ChunkNotFoundError
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 
     import numpy.typing as npt
+    from zarr_indexing import ChunkPlan, LazyArray
     from zarr_indexing.iteration import ChunkRead
 
     from zarr.abc.codec import CodecPipeline
     from zarr.core.array import AsyncArray
     from zarr.core.array_spec import ArraySpec
     from zarr.core.buffer import NDBuffer
-    from zarr.experimental.gather import GatherRead
 
 
+type _Read = tuple[LazyArray | ChunkPlan, npt.NDArray[Any]]
 type _Destination = tuple[ChunkRead, npt.NDArray[Any]]
 
 
-def _decoder(pipeline: CodecPipeline) -> ArrayBytesCodec | AsyncChunkTransform | None:
-    """Use single-chunk decoding only when it preserves pipeline and codec overrides."""
-    if type(pipeline) is BatchedCodecPipeline or type(pipeline) is FusedCodecPipeline:
-        if pipeline.supports_partial_decode:
-            return pipeline.array_bytes_codec
-        if all(type(c).decode is BaseCodec.decode for c in pipeline):
-            return AsyncChunkTransform(codecs=tuple(pipeline))
-    return None
+type _Job = Callable[[], Awaitable[None]]
 
 
 def _place(
@@ -57,7 +52,7 @@ def _place(
             fill = np.full((), fill_value_or_default(spec), dtype=spec.dtype.to_native_dtype())
             part = np.broadcast_to(fill, shape)
         elif box is None:
-            part = values[piece.crop]
+            part = values[piece.crop] if piece.crop else values
         elif box == piece.crop:
             part = values
         else:
@@ -69,37 +64,77 @@ def _place(
         piece.place(part, dest)
 
 
-async def _read_array(
-    pipeline: CodecPipeline, source: AsyncArray[Any], reads: Sequence[GatherRead], limit: int
-) -> None:
-    from zarr_indexing import dimension_grids_from_chunks, plan_chunks
+def _interleave[T](queues: Iterable[Iterator[T]]) -> Iterator[T]:
+    """Take one job per active source or shard, retiring exhausted queues."""
+    active = deque(queues)
+    while active:
+        jobs = active.popleft()
+        job = next(jobs, None)
+        if job is not None:
+            active.append(jobs)
+            yield job
+
+
+def _chunk_jobs(
+    pipeline: CodecPipeline,
+    source: AsyncArray[Any],
+    reads: Sequence[_Read],
+    limit: int,
+) -> Iterator[_Job | Iterator[_Job]]:
+    from zarr_indexing import ChunkPlan, IndexTransform, dimension_grids_from_chunks, plan_chunks
     from zarr_indexing.iteration import iter_chunk_reads
 
-    decoder = _decoder(pipeline)
-    # ChunkPlan is lazy. Materialize only the partition that will be decoded.
-    grids = (
-        dimension_grids_from_chunks(decoder.chunk_shape, source.shape)
-        if type(decoder) is ShardingCodec
-        else None
-    )
+    decoder = _gather_decoder(pipeline)
+    sharding = decoder if type(decoder) is ShardingCodec else None
+    grid = source._chunk_grid
+    # Bulk assembly saves per-chunk planning for densely tiled raw shards.
+    # Small shards cost less to place directly than to copy through a temporary.
+    transform = reads[0][0].transform
+    if (
+        sharding is not None
+        and type(pipeline) is FusedCodecPipeline
+        and sharding._is_raw_shard
+        and grid.is_regular
+        and prod(grid.chunk_shape) >= 128 * prod(sharding.chunk_shape)
+        and len(reads) == 1
+        and reads[0][1].shape == source.shape
+        and not any(transform.domain.inclusive_min)
+        and transform == IndexTransform.identity(transform.domain)
+    ):
+        sharding = None
+    if sharding is None:
+        chunk_sizes = grid.chunk_shape if grid.is_regular else grid.chunk_sizes
+    else:
+        chunk_sizes = sharding.chunk_shape
+    grids = dimension_grids_from_chunks(chunk_sizes, source.shape)
 
     metadata = source.metadata
     config = source.config
     if metadata.zarr_format == 2:
         config = replace(config, order=metadata.order)
     prototype = default_buffer_prototype()
-    grid = source._chunk_grid
     chunks: dict[tuple[int, ...], dict[tuple[int, ...], list[_Destination]]] = {}
-    for read in reads:
-        plan = read.plan if grids is None else plan_chunks(read.plan.transform, grids)
+    for request, out in reads:
+        # Logical parts can differ from physical chunks, especially inside shards.
+        if isinstance(request, ChunkPlan) and request.dimension_grids == grids:
+            plan = request
+        else:
+            plan = plan_chunks(request.transform, grids)
         for piece in iter_chunk_reads(plan.partition()):
-            if type(decoder) is ShardingCodec:
-                coords, inner = decoder._shard_coords(piece.chunk_coords, grid)
+            if sharding is not None:
+                coords, inner = sharding._shard_coords(piece.chunk_coords, grid)
             else:
                 coords, inner = piece.chunk_coords, ()
-            chunks.setdefault(coords, {}).setdefault(inner, []).append((piece, read.out))
+            chunks.setdefault(coords, {}).setdefault(inner, []).append((piece, out))
 
-    async def read_chunk(coords: tuple[int, ...]) -> None:
+    # Split large shards into independent decode jobs. Coalesce small inner
+    # chunks when this source alone already supplies enough work for the pool.
+    batch_size = 1
+    if sharding is not None:
+        count = sum(map(len, chunks.values()))
+        batch_size = max(1, (count + limit - 1) // limit)
+
+    def jobs(coords: tuple[int, ...]) -> _Job | Iterator[_Job]:
         groups = chunks[coords]
         key = metadata.encode_chunk_key(coords)
         spec = _get_chunk_spec(metadata, grid, coords, config, prototype)
@@ -109,14 +144,22 @@ async def _read_array(
             if not config.read_missing_chunks:
                 raise ChunkNotFoundError(f"Chunk {key} not found in store '{source.store_path}'")
 
-        if type(decoder) is ShardingCodec:
-            blocks = await decoder._decode_chunks(getter, spec, set(groups))
-            if blocks is None:
-                check_missing()
-            for inner, targets in groups.items():
-                # Missing inner chunks of a present shard always fill.
-                _place(None if blocks is None else blocks[inner], targets, spec)
-            return
+        if sharding is not None:
+            read = sharding._chunk_reader(getter, spec, set(groups))
+
+            async def inner_job(batch: tuple[tuple[int, ...], ...]) -> None:
+                blocks = await read(batch)
+                if blocks is None:
+                    check_missing()
+                for inner_coord in batch:
+                    _place(
+                        None if blocks is None else blocks[inner_coord], groups[inner_coord], spec
+                    )
+
+            # Raw inner chunks need only slicing. Keep a single job per fetch.
+            if sharding._is_raw_shard or len(groups) <= batch_size:
+                return partial(inner_job, tuple(groups))
+            return (partial(inner_job, batch) for batch in batched(groups, batch_size))
         requests = groups[()]
         box = requests[0][0].crop
         if len(requests) > 1:
@@ -127,23 +170,14 @@ async def _read_array(
                 )
                 for d in range(len(coords))
             )
-        shape = tuple(s.stop - s.start for s in box)
-        if isinstance(decoder, AsyncChunkTransform):
-            buf = await getter.get(prototype=prototype)
-            block = None if buf is None else (await decoder.decode_chunk(buf, spec))[box]
-        elif type(decoder) is BytesCodec:
-            block = await decoder._decode_partial_single(getter, box, spec)
-        else:
-            block = prototype.nd_buffer.empty(
-                shape=shape, dtype=spec.dtype.to_native_dtype(), order=spec.order
-            )
-            results = await pipeline.read(
-                [(getter, spec, box, (slice(None),) * len(box), shape == spec.shape)], block
-            )
-            if not config.read_missing_chunks and results and results[0]["status"] == "missing":
-                block = None
-        if block is None:
-            check_missing()
-        _place(block, requests, spec, box)
 
-    await concurrent_foreach(((coord,) for coord in chunks), read_chunk, min(limit, len(chunks)))
+        async def regular_job() -> None:
+            block = await _read_gather_block(pipeline, decoder, getter, spec, box)
+            if block is None:
+                check_missing()
+            _place(block, requests, spec, box)
+
+        return regular_job
+
+    for coord in chunks:
+        yield jobs(coord)

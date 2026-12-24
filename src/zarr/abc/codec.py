@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from zarr.core.indexing import SelectorTuple
     from zarr.core.metadata import ArrayMetadata
     from zarr.core.metadata.v3 import ChunkGridMetadata
-    from zarr.experimental.gather import GatherRead
+    from zarr.experimental import GatherRead
     from zarr.types import AnyAsyncArray
 
 __all__ = [
@@ -496,9 +496,9 @@ class CodecPipeline:
         repeated and overlapping runs. Delegate unsupported batches to
         `super().read_gather(array, reads, concurrency=concurrency)` to use the default reader.
         """
-        from zarr.core._gather import _read_array
+        from zarr.experimental._gather import _execute
 
-        await _read_array(self, array, reads, concurrency)
+        await _execute(((array, r.plan, r.out) for r in reads), limit=concurrency)
 
     @abstractmethod
     async def write(

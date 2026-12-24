@@ -23,6 +23,7 @@ import zarr_indexing.lazy_array as lazy_array_module
 from zarr_indexing import (
     ArrayMap,
     ChunkGrid,
+    ChunkPlan,
     ChunkProjection,
     ConstantMap,
     DimensionMap,
@@ -2620,3 +2621,41 @@ def test_dask_is_only_required_for_tokenization(monkeypatch: pytest.MonkeyPatch)
     np.testing.assert_array_equal(view.result(), data[1:])
     with pytest.raises(ModuleNotFoundError):
         view.__dask_tokenize__()
+
+
+def test_plan_executor_respects_readers_prepared_parts_and_empty_views() -> None:
+    plans: list[ChunkPlan] = []
+
+    def execute(source: Any, plan: ChunkPlan, out: Any) -> None:
+        plans.append(plan)
+        basic_reader.read_into(source, ReadContext(plan.transform), out)
+
+    reader = RecordingReader()
+    data = np.arange(12)
+    base = LazyArray(data).with_reader(reader).with_plan_executor(execute)
+    view = base.with_dim_names(["x"]).with_parts((4,))[1:10]
+    assert view.plan_executor is execute
+    assert view[:0].result().size == 0
+    parts = tuple(view.parts())
+    assert all(p.view.plan_executor is execute for p in parts)
+    assert not plans
+    np.testing.assert_array_equal(np.asarray(view), data[1:10])
+    assert len(plans) == 1
+    assert plans[0].transform is view.transform
+    assert len(plans[0].partition()) == 3
+    assert not reader.calls
+    np.testing.assert_array_equal(view.result(parts=parts), data[1:10])
+    assert len(reader.calls) == 3
+    wrapped = view.with_reader(reader)
+    assert wrapped.plan_executor is None
+    np.testing.assert_array_equal(wrapped.result(), data[1:10])
+    assert len(reader.calls) == 6
+    assert len(plans) == 1
+
+
+def test_plan_executor_rejects_replacement_output() -> None:
+    def bad_executor(source: Any, plan: ChunkPlan, out: Any) -> Any:
+        return out
+
+    with pytest.raises(TypeError, match="plan executor must return None"):
+        LazyArray(np.arange(6)).with_plan_executor(bad_executor).result()

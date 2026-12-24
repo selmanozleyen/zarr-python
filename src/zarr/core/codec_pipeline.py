@@ -14,6 +14,7 @@ from zarr.abc.codec import (
     ArrayBytesCodec,
     ArrayBytesCodecPartialDecodeMixin,
     ArrayBytesCodecPartialEncodeMixin,
+    BaseCodec,
     BytesBytesCodec,
     Codec,
     CodecPipeline,
@@ -31,6 +32,7 @@ from zarr.core.chunk_utils import (
 )
 from zarr.core.common import concurrent_iter, concurrent_map
 from zarr.core.config import config
+from zarr.core.decode_limit import bytes_codec_limits, with_decode_limit
 from zarr.errors import ZarrUserWarning
 from zarr.registry import register_pipeline
 
@@ -547,8 +549,9 @@ class AsyncChunkTransform:
         aa_specs, ab_spec = resolve_aa_specs(self._aa_codecs, chunk_spec)
 
         data: Buffer = chunk_bytes
-        for bb_codec in reversed(self._bb_codecs):
-            data = await bb_codec._decode_single(data, ab_spec)
+        limits = bytes_codec_limits(self._ab_codec, self._bb_codecs, ab_spec)
+        for bb_codec, limit in zip(reversed(self._bb_codecs), reversed(limits), strict=True):
+            data = await bb_codec._decode_single(data, with_decode_limit(ab_spec, limit))
 
         chunk_array: NDBuffer = await self._ab_codec._decode_single(data, ab_spec)
 
@@ -704,12 +707,18 @@ class BatchedCodecPipeline(CodecPipeline):
             bb_codecs_with_spec,
         ) = self._codecs_with_resolved_metadata_batched(chunk_specs)
 
-        for bb_codec, chunk_spec_batch in bb_codecs_with_spec[::-1]:
+        ab_codec, chunk_spec_batch = ab_codec_with_spec
+        bb_codecs = [codec for codec, _ in bb_codecs_with_spec]
+        limits = [bytes_codec_limits(ab_codec, bb_codecs, spec) for spec in chunk_spec_batch]
+        for i, (bb_codec, bb_spec_batch) in reversed(list(enumerate(bb_codecs_with_spec))):
+            limited_spec_batch = [
+                with_decode_limit(spec, chunk_limits[i])
+                for spec, chunk_limits in zip(bb_spec_batch, limits, strict=True)
+            ]
             chunk_bytes_batch = await bb_codec.decode(
-                zip(chunk_bytes_batch, chunk_spec_batch, strict=False)
+                zip(chunk_bytes_batch, limited_spec_batch, strict=False)
             )
 
-        ab_codec, chunk_spec_batch = ab_codec_with_spec
         chunk_array_batch = await ab_codec.decode(
             zip(chunk_bytes_batch, chunk_spec_batch, strict=False)
         )
@@ -1383,3 +1392,41 @@ class FusedCodecPipeline(CodecPipeline):
 
 
 register_pipeline(FusedCodecPipeline)
+
+
+def _gather_decoder(pipeline: CodecPipeline) -> ArrayBytesCodec | AsyncChunkTransform | None:
+    """Use single-chunk decoding only when it preserves pipeline and codec overrides."""
+    if type(pipeline) is BatchedCodecPipeline or type(pipeline) is FusedCodecPipeline:
+        if pipeline.supports_partial_decode:
+            return pipeline.array_bytes_codec
+        if all(type(c).decode is BaseCodec.decode for c in pipeline):
+            return AsyncChunkTransform(codecs=tuple(pipeline))
+    return None
+
+
+async def _read_gather_block(
+    pipeline: CodecPipeline,
+    decoder: ArrayBytesCodec | AsyncChunkTransform | None,
+    getter: ByteGetter,
+    spec: ArraySpec,
+    box: tuple[slice, ...],
+) -> NDBuffer | None:
+    """Decode a bounding crop, respecting custom pipeline and codec overrides."""
+    from zarr.codecs.bytes import BytesCodec
+
+    prototype = spec.prototype
+    if isinstance(decoder, AsyncChunkTransform):
+        buf = await getter.get(prototype=prototype)
+        return None if buf is None else (await decoder.decode_chunk(buf, spec))[box]
+    if type(decoder) is BytesCodec:
+        return await decoder._decode_partial_single(getter, box, spec)
+    shape = tuple(s.stop - s.start for s in box)
+    block = prototype.nd_buffer.empty(
+        shape=shape, dtype=spec.dtype.to_native_dtype(), order=spec.order
+    )
+    results = await pipeline.read(
+        [(getter, spec, box, (slice(None),) * len(box), shape == spec.shape)], block
+    )
+    if not spec.config.read_missing_chunks and results and results[0]["status"] == "missing":
+        return None
+    return block

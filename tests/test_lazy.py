@@ -14,7 +14,6 @@ from hypothesis import given, settings
 from numpy.testing import assert_array_equal
 
 import zarr
-from zarr.errors import LazyIndexingDisabledError
 from zarr.experimental import AsyncLazyArray
 from zarr.storage import LoggingStore, MemoryStore
 from zarr.testing.strategies import (
@@ -25,7 +24,7 @@ from zarr.testing.strategies import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable
 
     from zarr.types import AnyArray
 
@@ -42,12 +41,6 @@ any_array = st.one_of(
     sharded_arrays(shapes=npst.array_shapes(min_dims=1, max_dims=3, min_side=1, max_side=8)),
 )
 DATA = np.arange(17 * 13, dtype="int32").reshape(17, 13)
-
-
-@pytest.fixture(autouse=True)
-def lazy_enabled() -> Iterator[None]:
-    with zarr.config.set({"experimental_lazy_indexing": True}):
-        yield
 
 
 def make_array(*, shards: tuple[int, ...] | None = None, store: Any = None) -> AnyArray:
@@ -163,26 +156,10 @@ def test_async_view_no_implicit_io() -> None:
     assert dict(store.counter) == {}
 
 
-def test_flag_off_raises() -> None:
-    arr = make_array()
-    with zarr.config.set({"experimental_lazy_indexing": False}):
-        for source in (arr, arr.async_array):
-            assert not hasattr(source, "lazy")
-            with pytest.raises(LazyIndexingDisabledError, match="ZARR_EXPERIMENTAL_LAZY_INDEXING"):
-                _ = source.lazy
-
-
-def test_flag_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ZARR_EXPERIMENTAL_LAZY_INDEXING", "True")
-    zarr.config.reset()
-    assert zarr.config.get("experimental_lazy_indexing") is True
-    assert_array_equal(make_array().lazy[2:4, 1].result(), DATA[2:4, 1])
-
-
 def test_zarr_indexing_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     arr = make_array()
     monkeypatch.setitem(sys.modules, "zarr_indexing", None)
-    with pytest.raises(ImportError, match=r"zarr\[lazy\]"):
+    with pytest.raises(ImportError, match="zarr-indexing"):
         _ = arr.lazy
 
 
@@ -266,11 +243,148 @@ async def test_cancelled_store_read_propagates(monkeypatch: pytest.MonkeyPatch) 
         await view.result()
 
 
-async def test_existing_views_survive_leaving_config_context() -> None:
+@pytest.mark.parametrize("convert", [False, True])
+def test_sync_result_schedules_multiple_chunks(
+    convert: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore()
+    view = make_array(store=store).lazy[:]
+    get = store.get
+    started = asyncio.Event()
+    active = peak = 0
+
+    async def read(*args: Any, **kwargs: Any) -> Any:
+        nonlocal active, peak
+        active += 1
+        peak = max(active, peak)
+        if active == 2:
+            started.set()
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            return await get(*args, **kwargs)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(store, "get", read)
+    with zarr.config.set({"async.concurrency": 2}):
+        assert_array_equal(np.asarray(view) if convert else view.result(), DATA)
+    assert peak == 2
+
+
+@pytest.mark.parametrize("method", ["from_zarr", "with_plan_executor"])
+def test_incompatible_indexing(monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+    from zarr_indexing import LazyArray
+
     arr = make_array()
-    with zarr.config.set({"experimental_lazy_indexing": False}):
-        with zarr.config.set({"experimental_lazy_indexing": True}):
-            view = arr.lazy[:2]
-            async_view = arr.async_array.lazy[:2]
-        assert_array_equal(view[1].result(), DATA[1])
-        assert_array_equal(await async_view[1].result(), DATA[1])
+    monkeypatch.delattr(LazyArray, method)
+    for source in (arr, arr.async_array):
+        with pytest.raises(ImportError, match="Upgrade zarr-indexing"):
+            _ = source.lazy
+    assert_array_equal(arr[:], DATA)
+
+
+def test_zarr_plan_executor_rejects_foreign_source() -> None:
+    from zarr_indexing import LazyArray
+
+    executor = make_array().lazy.plan_executor
+    assert executor is not None
+    view = LazyArray.from_numpy(DATA).with_plan_executor(executor)
+    with pytest.raises(TypeError, match="Zarr array"):
+        view.result()
+
+
+@pytest.mark.parametrize("dtype", ["T", "U3", "S4"])
+async def test_sharded_scalar_string(dtype: str) -> None:
+    data = np.array("x", dtype=dtype)
+    a = zarr.create_array({}, data=data, chunks=(), shards=())
+    for result in (a.lazy.result(), await a.async_array.lazy.result()):
+        assert result.shape == ()
+        assert_array_equal(result, data)
+
+
+def test_nested_shard_respects_inner_codec() -> None:
+    from zarr.codecs import BytesCodec, ShardingCodec, ZstdCodec
+
+    class Invert(ZstdCodec):
+        async def encode(self, chunks_and_specs: Any) -> Any:
+            return await super().encode([(invert(chunk), spec) for chunk, spec in chunks_and_specs])
+
+        async def decode(self, chunks_and_specs: Any) -> Any:
+            return [invert(chunk) for chunk in await super().decode(chunks_and_specs)]
+
+    def invert(chunk: Any) -> Any:
+        return None if chunk is None else type(chunk).from_array_like(~chunk.as_numpy_array())
+
+    data = np.arange(8, dtype="i4")
+    inner = ShardingCodec(chunk_shape=(2,), codecs=[BytesCodec(), Invert()])
+    a = zarr.create_array(
+        {}, data=data, chunks=(4,), shards=(8,), serializer=inner, compressors=None
+    )
+    assert_array_equal(a.lazy.result(), data)
+
+
+async def test_shared_shard_failure_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = MemoryStore()
+    a = make_array(store=store, shards=(20, 16))
+    attempts = 0
+
+    async def fail(*args: Any, **kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        await asyncio.sleep(0)
+        raise OSError("shard failed")
+
+    monkeypatch.setattr(store, "get", fail)
+    with zarr.config.set({"async.concurrency": 4}), pytest.raises(OSError, match="shard failed"):
+        await a.async_array.lazy.result()
+    assert attempts == 1
+
+
+def test_fused_full_shard_uses_bulk_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from zarr.codecs import ShardingCodec
+
+    with zarr.config.set({"codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline"}):
+        data = np.arange(4096, dtype="i4")
+        a = zarr.create_array(
+            {},
+            data=data,
+            chunks=(4,),
+            shards=data.shape,
+            compressors=None,
+            dimension_names=("time",),
+        )
+        original = ShardingCodec._decode_full_shard_bulk_if_uncompressed
+        used = []
+
+        def observe(self: ShardingCodec, *args: Any, **kwargs: Any) -> Any:
+            result = original(self, *args, **kwargs)
+            used.append(result is not None)
+            return result
+
+        monkeypatch.setattr(ShardingCodec, "_decode_full_shard_bulk_if_uncompressed", observe)
+        assert_array_equal(a.lazy[:].result(), data)
+        assert used == [True]
+        assert_array_equal(a.lazy[::-1].result(), data[::-1])
+
+
+async def test_custom_shard_decodes_share_worker_budget() -> None:
+    from zarr.codecs import GzipCodec
+
+    active = peak = 0
+
+    class CustomGzip(GzipCodec):
+        async def _decode_single(self, *args: Any, **kwargs: Any) -> Any:
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            try:
+                await asyncio.sleep(0)
+                return await super()._decode_single(*args, **kwargs)
+            finally:
+                active -= 1
+
+    data = np.arange(16)
+    with zarr.config.set({"async.concurrency": 2, "codec_pipeline.batch_size": 4}):
+        a = zarr.create_array({}, data=data, chunks=(1,), shards=(16,), compressors=CustomGzip())
+        assert_array_equal(await a.async_array.lazy.result(), data)
+    assert peak == 2

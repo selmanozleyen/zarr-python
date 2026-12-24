@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from zarr.core.array import Array
+from zarr.core.sync import sync
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -13,13 +14,25 @@ if TYPE_CHECKING:
 
     import numpy as np
     import numpy.typing as npt
-    from zarr_indexing import IndexTransform, LazyArray
+    from zarr_indexing import ChunkPlan, IndexTransform, LazyArray
 
     from zarr.types import AnyArray
 
 
-def _source_array(view: LazyArray) -> AnyArray:
-    source = view.array
+def _lazy_array_type() -> type[LazyArray]:
+    """Check the optional dependency at each public entry point."""
+    try:
+        from zarr_indexing import LazyArray
+    except ModuleNotFoundError as e:
+        if e.name != "zarr_indexing":
+            raise
+        raise ImportError("Install zarr-indexing to use .lazy") from e
+    if not hasattr(LazyArray, "from_zarr") or not hasattr(LazyArray, "with_plan_executor"):
+        raise ImportError("Upgrade zarr-indexing to a release with plan executor support")
+    return LazyArray
+
+
+def _source_array(source: object) -> AnyArray:
     if not isinstance(source, Array):
         raise TypeError("Expected a lazy view of a Zarr array")
     return source
@@ -53,7 +66,7 @@ class AsyncLazyArray:
 
     @property
     def dtype(self) -> np.dtype[Any]:
-        return _source_array(self._view).dtype
+        return _source_array(self._view.array).dtype
 
     @property
     def transform(self) -> IndexTransform:
@@ -88,7 +101,13 @@ class AsyncLazyArray:
 
     async def result(self) -> npt.NDArray[Any]:
         """Read this selection on the calling event loop."""
-        from zarr.experimental.gather import gather_async
+        from zarr.experimental._gather import gather_async
 
-        (result,) = await gather_async([self])
-        return result
+        return (await gather_async([self]))[0]
+
+
+def _execute_plan(source: object, plan: ChunkPlan, out: npt.NDArray[Any]) -> None:
+    """Run one synchronous result through the same scheduler as gather."""
+    from zarr.experimental._gather import _execute
+
+    sync(_execute([(_source_array(source).async_array, plan, out)]))
