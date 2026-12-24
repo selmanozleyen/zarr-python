@@ -587,10 +587,13 @@ def test_first_mixed_projection_expands_only_current_row(cols: Any) -> None:
         chunk_resolution, "concat_ranges", wraps=chunk_resolution.concat_ranges
     ) as expand:
         reads = iter_chunk_reads(part)
-        assert next(reads).chunk_coords == (0, 0)
+        first = next(reads)
+        assert first.chunk_coords == (0, 0)
         assert expand.call_count <= 2
-        assert next(reads).chunk_coords == (0, 1)
+        second = next(reads)
+        assert second.chunk_coords == (0, 1)
         assert expand.call_count <= 2
+        assert np.shares_memory(first._selection[0], second._selection[0])
         assert len(list(reads)) == 30
         assert expand.call_count <= 32
 

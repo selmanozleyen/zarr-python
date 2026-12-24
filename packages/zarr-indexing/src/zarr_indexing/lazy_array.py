@@ -401,7 +401,9 @@ def _partition_out_selection(
                 )
                 coordinates = output_map.offset + output_map.stride * axis.reshape(shape)
             else:
-                coordinates = output_map.offset + output_map.stride * output_map.index_array
+                coordinates = checked_affine(
+                    output_map.offset, output_map.stride, output_map.index_array
+                )
             correlated_selectors.append(np.asarray(coordinates, dtype=np.intp))
         return tuple(correlated_selectors)
 
