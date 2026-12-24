@@ -1034,6 +1034,20 @@ class ShardingCodec(
 
         return read
 
+    def _partial_inner_codec(self, spec: ArraySpec) -> BytesCodec | ShardingCodec | None:
+        """Only slice before decoding for a nested shard or a copying byte swap."""
+        if len(self.codecs) != 1:
+            return None
+        child = self.codecs[0]
+        if type(child) is ShardingCodec:
+            return child
+        if (
+            type(child) is BytesCodec
+            and child._stored_dtype(spec.dtype) != spec.dtype.to_native_dtype()
+        ):
+            return child
+        return None
+
     def _scatter_inner(
         self,
         shard: ShardMapping,
@@ -1044,16 +1058,15 @@ class ShardingCodec(
     ) -> None:
         chunk_spec = self._get_chunk_spec(spec)
         decode = self._inner_decoder(spec, chunk_spec)
-        child = self.codecs[0] if len(self.codecs) == 1 else None
+        child = self._partial_inner_codec(spec)
+        if child is not None and not (
+            spec.prototype == default_buffer_prototype() == numpy_buffer_prototype()
+        ):
+            child = None
         for coords, selection, dest, _ in pieces:
             if stop is not None and stop.is_set():
                 return
-            # Only a bare nested shard can honor a partial selection before
-            # decoding. Wrapping codecs must see the entire inner payload.
-            if (
-                type(child) is ShardingCodec
-                and spec.prototype == default_buffer_prototype() == numpy_buffer_prototype()
-            ):
+            if child is not None:
                 selected = child._decode_partial_sync(
                     _ShardingByteGetter(shard, coords), selection, chunk_spec
                 )
@@ -1073,9 +1086,10 @@ class ShardingCodec(
         from zarr.core.codec_pipeline import BatchedCodecPipeline
 
         if (
-            self._can_decode_whole_chunks
+            type(self) is ShardingCodec
+            and self._can_decode_whole_chunks
             and get_pipeline_class() is BatchedCodecPipeline
-            and spec.prototype == default_buffer_prototype()
+            and spec.prototype == default_buffer_prototype() == numpy_buffer_prototype()
         ):
             if self._is_raw_shard:
                 self._scatter_inner(shard, spec, pieces, out)
