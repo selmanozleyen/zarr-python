@@ -7,7 +7,10 @@ guarantees (or lack thereof) that apply to everything documented on this page.
 ## `FusedCodecPipeline`
 
 A *codec pipeline* is the machinery that turns chunks of array data into stored bytes and back, by running the configured codecs (filters, serializer, compressors) and performing the storage IO.
-The default pipeline, `BatchedCodecPipeline`, schedules both the IO and codec work asynchronously -- roughly one coroutine per chunk operation.
+The default pipeline, `BatchedCodecPipeline`, schedules I/O and codec work asynchronously.
+For sharded reads with built-in codecs, it can decode multiple compressed inner chunks
+in one worker. A partial read of a nested shard can skip unselected inner chunks
+when the codec chain allows independent access.
 
 `FusedCodecPipeline` is an experimental alternative that runs codec compute and synchronous IO *synchronously*, avoiding that per-chunk async scheduling overhead and nasty [`asyncio.to_thread` overhead](https://github.com/python/cpython/issues/136084).
 On real workloads the scheduling cost can dominate the actual codec work, so removing it is a significant speedup -- especially for **sharded arrays**, where a single shard read or write involves many inner chunks.
