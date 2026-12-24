@@ -4,6 +4,7 @@ import copy
 import pickle
 from dataclasses import replace
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -548,3 +549,15 @@ def test_fragmented_rows_stay_compact_across_chunks(axis: int, no_full_list: Non
     out = np.empty(view.shape, dtype=data.dtype)
     list(iter_filled([(view, out)]))
     np.testing.assert_array_equal(out, np.take(data, rows, axis=axis))
+
+
+def test_one_axis_streams_chunk_rows() -> None:
+    from zarr_indexing import iteration
+
+    shape = (1024,)
+    transform = IndexTransform.from_shape(shape).oindex[Intervals([0, 512], [256, 768])]
+    partition = plan_chunks(transform, dimension_grids_from_chunks((1,), shape)).partition()
+    with patch.object(iteration, "_IntervalRow", wraps=iteration._IntervalRow) as make_row:
+        reads = iter_chunk_reads(partition)
+        assert next(reads).chunk_coords == (0,)
+        assert make_row.call_count == 1
