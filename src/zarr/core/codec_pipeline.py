@@ -33,13 +33,14 @@ from zarr.core.common import _cancel_and_drain, concurrent_iter, concurrent_map
 from zarr.core.config import config
 from zarr.core.decode_limit import bytes_codec_limits, with_decode_limit
 from zarr.errors import ZarrUserWarning
-from zarr.registry import register_pipeline
+from zarr.registry import get_pipeline_class, register_pipeline
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
     from typing import Self
 
     from zarr.abc.store import ByteGetter, ByteSetter
+    from zarr.codecs.sharding import ShardingCodec
     from zarr.core.array_spec import ArraySpec
     from zarr.core.buffer import Buffer, BufferPrototype, NDBuffer
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar, ZDType
@@ -321,12 +322,48 @@ async def _encode_and_write_as_completed(
         await _cancel_and_drain(chain(write_tasks, encode_futures))
 
 
+async def _read_via_pipeline(
+    pipeline: CodecPipeline,
+    getter: ByteGetter,
+    box: tuple[slice, ...],
+    spec: ArraySpec,
+) -> NDBuffer | None:
+    """Use the ordinary pipeline read for custom implementations and bulk reads."""
+    prototype = spec.prototype
+    shape = tuple(s.stop - s.start for s in box)
+    block = prototype.nd_buffer.empty(
+        shape=shape, dtype=spec.dtype.to_native_dtype(), order=spec.order
+    )
+    results = await pipeline.read(
+        [(getter, spec, box, (slice(None),) * len(box), shape == spec.shape)], block
+    )
+    if not spec.config.read_missing_chunks and results and results[0]["status"] == "missing":
+        return None
+    return block
+
+
+def _can_decode_whole_chunks(codecs: Iterable[Codec]) -> bool:
+    """Only bypass pipeline dispatch for built-ins with equivalent decoding methods."""
+    from zarr.codecs import BloscCodec, BytesCodec, Crc32cCodec, GzipCodec, ZstdCodec
+
+    return all(
+        type(c) in (BytesCodec, BloscCodec, ZstdCodec, GzipCodec, Crc32cCodec)
+        and type(c).decode is BaseCodec.decode
+        for c in codecs
+    )
+
+
 def _single_reader(
-    pipeline: BatchedCodecPipeline,
+    pipeline: CodecPipeline,
 ) -> Callable[[ByteGetter, SelectorTuple, ArraySpec], Awaitable[NDBuffer | None]] | None:
     """Avoid batch scheduling for a single chunk when the codecs allow it."""
     from zarr.codecs.bytes import BytesCodec
 
+    if type(pipeline) is FusedCodecPipeline:
+        if not _can_decode_whole_chunks(pipeline):
+            return None
+    elif type(pipeline) is not BatchedCodecPipeline:
+        return None
     if pipeline.supports_partial_decode:
         codec = pipeline.array_bytes_codec
         return codec._decode_partial_single if type(codec) is BytesCodec else None
@@ -593,6 +630,21 @@ class AsyncChunkTransform:
             bb_data = bb_result
 
         return bb_data
+
+
+def _sharding_codec(pipeline: CodecPipeline) -> ShardingCodec | None:
+    from zarr.codecs.sharding import ShardingCodec
+
+    if type(pipeline) is BatchedCodecPipeline or type(pipeline) is FusedCodecPipeline:
+        codec = pipeline.array_bytes_codec
+        # A bound Fused pipeline can keep a different transform after a config change.
+        if (
+            type(codec) is ShardingCodec
+            and pipeline.supports_partial_decode
+            and get_pipeline_class() is type(pipeline)
+        ):
+            return codec
+    return None
 
 
 @dataclass(frozen=True)
