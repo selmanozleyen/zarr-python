@@ -180,9 +180,10 @@ def _chunk_jobs(
             plan = plan_chunks(request.transform, grids)
         pieces = iter_chunk_reads(plan.partition())
         if sharding is None and len(reads) == 1:
-            # Start the first reads immediately. Plan the rest in bounded
-            # batches to avoid interleaving expensive projections with every GET.
-            for piece in chain(islice(pieces, limit), chain.from_iterable(batched(pieces, 128))):
+            # Group projection work to avoid switching between point planning
+            # and job setup for every GET. Start I/O after one worker pool's worth.
+            initial = tuple(islice(pieces, limit))
+            for piece in chain(initial, chain.from_iterable(batched(pieces, 128))):
                 yield jobs(piece.chunk_coords, {(): [(piece, out)]})
             return
         for piece in pieces:
