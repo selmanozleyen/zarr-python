@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from threading import Event
+from threading import Barrier, Event
 from typing import Any
 
 import numpy as np
@@ -100,41 +100,46 @@ def test_nested_skip_corrupt_gap(pipeline: str) -> None:
             a[1:2]
 
 
-async def test_cancel_stops_decode_after_current_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("workers", [1, 2])
+async def test_cancel_stops_decode_after_current_chunk(
+    monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
     a = zarr.create_array(
         {}, data=np.arange(1, 129), chunks=(1,), shards=(128,), compressors=ZstdCodec()
     )
-    started, release, finished = Event(), Event(), Event()
+    started = Barrier(workers + 1, timeout=5)
+    finished = Barrier(workers + 1, timeout=5)
+    release = Event()
     decode = ZstdCodec._decode_sync
     scatter = ShardingCodec._scatter_inner
-    calls = 0
+    calls: list[None] = []
 
     def pause(*args: Any, **kwargs: Any) -> Any:
-        nonlocal calls
-        calls += 1
-        started.set()
-        assert release.wait(5)
+        calls.append(None)
+        if not release.is_set():
+            started.wait()
+            assert release.wait(5)
         return decode(*args, **kwargs)
 
     def observe(*args: Any, **kwargs: Any) -> None:
         try:
             scatter(*args, **kwargs)
         finally:
-            finished.set()
+            finished.wait()
 
     monkeypatch.setattr(ZstdCodec, "_decode_sync", pause)
     monkeypatch.setattr(ShardingCodec, "_scatter_inner", observe)
-    with zarr.config.set({"async.concurrency": 1}):
+    with zarr.config.set({"async.concurrency": workers}):
         task = asyncio.create_task(a.async_array.getitem(slice(None)))
         try:
-            assert await asyncio.to_thread(started.wait, 5)
+            await asyncio.to_thread(started.wait)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
         finally:
             release.set()
-        assert await asyncio.to_thread(finished.wait, 5)
-        assert calls == 1
+        await asyncio.to_thread(finished.wait)
+        assert len(calls) == workers
 
 
 def test_custom_shard_pipeline_roundtrip() -> None:
@@ -207,10 +212,11 @@ def test_byteswap_only_requested_window(pipeline: str, monkeypatch: pytest.Monke
         assert sizes == [data.itemsize]
 
 
-def test_sparse_shard_shares_present_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
-    from threading import Barrier
-
-    data = np.array([1, 2, 0, 0])
+@pytest.mark.parametrize("values", [(1, 2, 0, 0), (1, 0, 2, 0)])
+async def test_sparse_shard_shares_present_chunks(
+    monkeypatch: pytest.MonkeyPatch, values: tuple[int, ...]
+) -> None:
+    data = np.array(values)
     a = zarr.create_array(
         {}, data=data, chunks=(1,), shards=(4,), compressors=ZstdCodec(), fill_value=0
     )
@@ -223,4 +229,4 @@ def test_sparse_shard_shares_present_chunks(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(ZstdCodec, "_decode_sync", observe)
     with zarr.config.set({"async.concurrency": 2}):
-        assert_array_equal(a[:], data)
+        assert_array_equal(await a.async_array.getitem(slice(None)), data)

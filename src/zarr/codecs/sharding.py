@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -52,6 +53,7 @@ from zarr.core.chunk_utils import (
 )
 from zarr.core.common import (
     ShapeLike,
+    ceildiv_int,
     concurrent_map,
     parse_chunk_shape,
     parse_named_configuration,
@@ -1094,19 +1096,24 @@ class ShardingCodec(
                 return
             # Each batch writes a disjoint part of a private shard buffer.
             limit = zarr_config.get("async.concurrency")
-            # Interleave projections so a contiguous run of stored chunks in
-            # an otherwise empty shard can use more than one decoder.
-            workers = min(limit or len(pieces), len(pieces))
+            # For 32 similar chunks at a limit of 10, eight workers finish in
+            # four rounds. Submitting ten jobs would still take four rounds.
+            size = max(1, ceildiv_int(len(pieces), limit)) if limit else 1
+            workers = ceildiv_int(len(pieces), size)
             # Cancelling to_thread cannot interrupt an in-flight codec call.
             stop = Event()
             try:
                 if workers <= 1:
                     await asyncio.to_thread(self._scatter_inner, shard, spec, pieces, out, stop)
                 else:
+                    # Let workers take the next projection so repeating fill
+                    # patterns do not predetermine which worker decodes it.
+                    todo: deque[ChunkProjection | None] = deque(pieces)
+                    todo.extend([None] * workers)
                     await concurrent_map(
                         (
-                            (self._scatter_inner, shard, spec, pieces[i::workers], out, stop)
-                            for i in range(workers)
+                            (self._scatter_inner, shard, spec, iter(todo.popleft, None), out, stop)
+                            for _ in range(workers)
                         ),
                         asyncio.to_thread,
                         limit,
