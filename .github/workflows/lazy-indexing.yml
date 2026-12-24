@@ -13,6 +13,7 @@ on:
       - 'src/zarr/core/_gather.py'
       - 'src/zarr/core/codec_pipeline.py'
       - 'src/zarr/codecs/sharding.py'
+      - 'tests/test_gather.py'
       - 'pyproject.toml'
   workflow_dispatch:
 
@@ -32,4 +33,4 @@ jobs:
         run: |
           uv sync --frozen --group lazy-test --group test
           .venv/bin/python -c "import zarr_indexing"
-          .venv/bin/python -m pytest tests/test_lazy.py tests/test_common.py
+          .venv/bin/python -m pytest tests/test_lazy.py tests/test_common.py tests/test_gather.py
