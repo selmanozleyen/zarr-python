@@ -14,6 +14,7 @@ from zarr.core.common import (
     ceildiv,
     concurrent_foreach,
     concurrent_iter,
+    concurrent_map,
     parse_bool,
     parse_int,
     parse_name,
@@ -120,8 +121,25 @@ async def test_concurrent_iter_schedules_eagerly() -> None:
     assert results == [0, 1, 2]
 
 
-# todo: test
-def test_concurrent_map() -> None: ...
+@pytest.mark.parametrize("error", [OSError, asyncio.CancelledError])
+async def test_concurrent_map_drains_siblings(error: type[BaseException]) -> None:
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def work(i: int) -> None:
+        if i == 0:
+            await started.wait()
+            raise error
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            finished.set()
+
+    with pytest.raises(error):
+        await asyncio.wait_for(concurrent_map([(0,), (1,)], work), timeout=2)
+    assert finished.is_set()
 
 
 class _Abort(BaseException):
@@ -217,6 +235,33 @@ async def test_concurrent_foreach_base_exception_is_raised_bare() -> None:
 
     with pytest.raises(_Abort):
         await concurrent_foreach([(0,), (1,)], work, 1)
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+async def test_cancelled_worker_cannot_report_success(limit: int) -> None:
+    """A child may see cancellation from its awaited future even with a live parent."""
+    active = 0
+    blocked = asyncio.Event()
+
+    async def work(i: int) -> None:
+        nonlocal active
+        active += 1
+        try:
+            if i == 0:
+                if limit > 1:
+                    await blocked.wait()
+                future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                future.cancel()
+                await future
+            else:
+                blocked.set()
+                await asyncio.Event().wait()
+        finally:
+            active -= 1
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(concurrent_foreach([(0,), (1,)], work, limit), timeout=2)
+    assert active == 0
 
 
 # todo: test
