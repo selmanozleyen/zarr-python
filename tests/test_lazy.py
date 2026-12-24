@@ -302,7 +302,8 @@ async def test_sharded_scalar_string(dtype: str) -> None:
         assert_array_equal(result, data)
 
 
-def test_nested_shard_respects_inner_codec() -> None:
+@pytest.mark.parametrize("shards", [None, (8,)])
+def test_nested_shard_respects_inner_codec(shards: tuple[int, ...] | None) -> None:
     from zarr.codecs import BytesCodec, ShardingCodec, ZstdCodec
 
     class Invert(ZstdCodec):
@@ -318,9 +319,17 @@ def test_nested_shard_respects_inner_codec() -> None:
     data = np.arange(8, dtype="i4")
     inner = ShardingCodec(chunk_shape=(2,), codecs=[BytesCodec(), Invert()])
     a = zarr.create_array(
-        {}, data=data, chunks=(4,), shards=(8,), serializer=inner, compressors=None
+        {}, data=data, chunks=(4,), shards=shards, serializer=inner, compressors=None
     )
     assert_array_equal(a.lazy.result(), data)
+    with zarr.config.set({"codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline"}):
+        assert_array_equal(a[:], data)
+        assert_array_equal(a.lazy.result(), data)
+        b = zarr.create_array(
+            {}, data=data, chunks=(4,), shards=shards, serializer=inner, compressors=None
+        )
+        assert_array_equal(b.lazy.result(), data)
+    assert_array_equal(b[:], data)
 
 
 async def test_shared_shard_failure_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
