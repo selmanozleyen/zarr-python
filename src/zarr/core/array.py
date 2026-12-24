@@ -165,12 +165,14 @@ if TYPE_CHECKING:
     from typing import Self
 
     import numpy.typing as npt
+    from zarr_indexing import LazyArray
 
     from zarr.abc.codec import CodecPipeline
     from zarr.abc.store import Store
     from zarr.codecs.sharding import IndexLocation, ShardingCodec
     from zarr.core.buffer import Buffer
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar
+    from zarr.experimental.lazy import AsyncLazyArray
     from zarr.storage import StoreLike
     from zarr.types import AnyArray, AnyAsyncArray, ArrayV2, ArrayV3, AsyncArrayV2, AsyncArrayV3
 
@@ -1747,6 +1749,13 @@ class AsyncArray[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         [set_coordinate_selection][zarr.Array.set_coordinate_selection], [get_mask_selection][zarr.Array.get_mask_selection] and
         [set_mask_selection][zarr.Array.set_mask_selection] for documentation and examples."""
         return AsyncVIndex(self)
+
+    @property
+    def lazy(self) -> AsyncLazyArray:
+        """Experimental: compose a read without I/O. Use `await view.result()`."""
+        from zarr.experimental.lazy import AsyncLazyArray
+
+        return AsyncLazyArray(Array(self).lazy)
 
     async def resize(self, new_shape: ShapeLike, delete_outside_chunks: bool = True) -> None:
         """
@@ -3959,6 +3968,20 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         [set_block_selection][zarr.Array.set_block_selection] for documentation and
         examples."""
         return BlockIndex(self)
+
+    @property
+    def lazy(self) -> LazyArray:
+        """Experimental: a `zarr_indexing.LazyArray` view with deferred reads.
+
+        See [lazy indexing](../../user-guide/experimental.md#lazy-indexing-with-arraylazy).
+        """
+        from zarr.experimental.lazy import _execute_plan, _lazy_array_type
+
+        LazyArray = _lazy_array_type()
+        # Partition by storage chunk so the codec can coalesce reads within a shard.
+        grid = self._chunk_grid
+        chunks = grid.chunk_shape if grid.is_regular else grid.chunk_sizes
+        return LazyArray.from_zarr(self, chunks=chunks).with_plan_executor(_execute_plan)
 
     def resize(self, new_shape: ShapeLike) -> None:
         """
