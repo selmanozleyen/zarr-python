@@ -143,6 +143,25 @@ def concurrent_iter[T: tuple[Any, ...], V](
     return [asyncio.create_task(run(item)) for item in items]
 
 
+async def _cancel_and_drain(futures: Iterable[asyncio.Future[Any]]) -> None:
+    """Cancel every not-yet-done future/task and await its outcome.
+
+    Used to clean up work spawned by a drain loop (`asyncio.as_completed` +
+    `await`) when the loop exits early via exception. Without this, tasks
+    already spawned keep running unattended after the caller has moved on,
+    and an eventual failure surfaces as an unraisable "exception was never
+    retrieved" warning instead of being observed here.
+    """
+    pending = [f for f in futures if not f.done()]
+    if len(pending) == 0:
+        return
+    for f in pending:
+        # A second cancellation could interrupt an async cleanup in progress.
+        if not isinstance(f, asyncio.Task) or not f.cancelling():
+            f.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+
+
 async def concurrent_map[T: tuple[Any, ...], V](
     items: Iterable[T],
     func: Callable[..., Awaitable[V]],
@@ -155,10 +174,7 @@ async def concurrent_map[T: tuple[Any, ...], V](
     except BaseException:
         # gather propagates the first failure while other tasks may still be
         # decoding or writing into buffers owned by the caller.
-        for task in tasks:
-            if not task.cancelling():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await _cancel_and_drain(tasks)
         raise
 
 

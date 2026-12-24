@@ -29,7 +29,7 @@ from zarr.core.chunk_utils import (
     merge_and_encode_chunk,
     scatter_chunk,
 )
-from zarr.core.common import concurrent_iter, concurrent_map
+from zarr.core.common import _cancel_and_drain, concurrent_iter, concurrent_map
 from zarr.core.config import config
 from zarr.core.decode_limit import bytes_codec_limits, with_decode_limit
 from zarr.errors import ZarrUserWarning
@@ -200,23 +200,6 @@ def pipeline_supports_partial_encode(
     if require_no_aa_bb and (len(array_array_codecs) + len(bytes_bytes_codecs)) != 0:
         return False
     return isinstance(array_bytes_codec, ArrayBytesCodecPartialEncodeMixin)
-
-
-async def _cancel_and_drain(futures: Iterable[asyncio.Future[Any]]) -> None:
-    """Cancel every not-yet-done future/task and await its outcome.
-
-    Used to clean up work spawned by a drain loop (`asyncio.as_completed` +
-    `await`) when the loop exits early via exception. Without this, tasks
-    already spawned keep running unattended after the caller has moved on,
-    and an eventual failure surfaces as an unraisable "exception was never
-    retrieved" warning instead of being observed here.
-    """
-    pending = [f for f in futures if not f.done()]
-    if len(pending) == 0:
-        return
-    for f in pending:
-        f.cancel()
-    await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def _fetch_and_decode_as_completed(
