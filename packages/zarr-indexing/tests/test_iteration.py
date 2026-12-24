@@ -769,3 +769,71 @@ def test_select_together_with_a_dimension_no_view_has_raises() -> None:
     """A misspelled name would otherwise select nothing and return whole views."""
     with pytest.raises(ValueError, match=r"no view has the dimensions \['why'\]"):
         select_together({"a": _named(np.arange(6), "y")}, {"why": 0})
+
+
+@pytest.mark.parametrize("shape", [(1024, 1), (1, 1024)])
+def test_first_chunk_read_streams_axes(
+    shape: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zarr_indexing import IndexTransform, dimension_grids_from_chunks, plan_chunks
+
+    grids = dimension_grids_from_chunks((1, 1), shape)
+    plan = plan_chunks(IndexTransform.from_shape(shape), grids)
+    groups = iteration._axis_groups
+    visited = 0
+
+    def observe(*args: Any) -> Iterator[Any]:
+        nonlocal visited
+        for group in groups(*args):
+            visited += 1
+            yield group
+
+    monkeypatch.setattr(iteration, "_axis_groups", observe)
+    assert next(iteration.iter_chunk_reads(plan.partition())).chunk_coords == (0, 0)
+    assert visited == 2
+
+
+def test_read_general_projection_with_shifted_origin() -> None:
+    from zarr_indexing import IndexTransform, dimension_grids_from_chunks, plan_chunks
+
+    data = np.arange(12)
+    transform = (
+        IndexTransform.from_shape(data.shape).oindex[[9, 1, 10, 0]].translate_domain_by((-3,))
+    )
+    partition = plan_chunks(transform, dimension_grids_from_chunks((4,), data.shape)).partition()
+    out = np.empty(4, dtype=int)
+    for read in iteration.iter_chunk_reads(partition):
+        start = read.chunk_coords[0] * 4
+        read.place(data[start : start + 4][read.crop], out)
+    np.testing.assert_array_equal(out, data[[9, 1, 10, 0]])
+
+
+def test_scalar_placement_preserves_string_dtype() -> None:
+    data = np.array(["abc"], dtype=np.dtypes.StringDType())
+    view = LazyArray.from_numpy(data)[0]
+    out = np.empty((), dtype="V3")
+    list(iter_filled([(view, out)]))
+    assert out.tobytes() == b"abc"
+
+
+def test_chunk_read_preserves_scalar_object() -> None:
+    from zarr_indexing import IndexTransform, plan_chunks
+
+    data = np.asarray("abc", dtype=object)
+    out = np.empty_like(data)
+    part = plan_chunks(IndexTransform.from_shape(()), ()).partition()
+    (read,) = iteration.iter_chunk_reads(part)
+    read.place(data[(*read.crop, ...)], out)
+    assert out[()] == "abc"
+
+
+def test_iteration_accepts_edge_grid() -> None:
+    from zarr_indexing.grid import EdgeDimensionGrid
+
+    class Source(CountingSource):
+        metadata = None
+
+    data = np.arange(5)
+    view = LazyArray.from_zarr(Source(data, (2,)), grids=(EdgeDimensionGrid([2, 3]),))
+    (result,) = iter_values([view])
+    np.testing.assert_array_equal(result, data)
