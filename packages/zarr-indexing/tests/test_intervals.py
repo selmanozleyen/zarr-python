@@ -550,6 +550,20 @@ def test_one_axis_streams_chunk_rows() -> None:
         assert make_row.call_count == 1
 
 
+@pytest.mark.skipif(np.iinfo(np.intp).bits < 64, reason="requires 64-bit coordinates")
+def test_oversized_trailing_edge_preserves_exact_interval_bounds() -> None:
+    from zarr_indexing import VaryingDimension
+
+    start = 2**53
+    grid = VaryingDimension([start - 2, 3, 5, 2**63 - start - 6], extent=start + 6)
+    t = IndexTransform.from_shape((start + 6,)).oindex[Intervals([start], [start + 3])]
+    out = np.full(3, -1)
+    for read in iter_chunk_reads(plan_chunks(t, [grid]).partition()):
+        offset = grid.chunk_offset(read.chunk_coords[0])
+        read.place(np.arange(offset + read.crop[0].start, offset + read.crop[0].stop), out)
+    np.testing.assert_array_equal(out, np.arange(start, start + 3))
+
+
 def test_interval_in_chunk_extending_beyond_intp() -> None:
     end = int(np.iinfo(np.intp).max) + 1
     grids = dimension_grids_from_chunks((3,), shape=(end + 1,))
@@ -568,12 +582,17 @@ def test_first_mixed_projection_expands_only_current_row(cols: Any) -> None:
 
     starts = np.arange(0, 128, 4)
     t = IndexTransform.from_shape((128, 4)).oindex[Intervals(starts, starts + 2), cols]
-    part = plan_chunks(t, dimension_grids_from_chunks((8, 4), (128, 4))).partition()
+    part = plan_chunks(t, dimension_grids_from_chunks((8, 2), (128, 4))).partition()
     with patch.object(
         chunk_resolution, "concat_ranges", wraps=chunk_resolution.concat_ranges
     ) as expand:
-        assert next(iter_chunk_reads(part)).chunk_coords == (0, 0)
+        reads = iter_chunk_reads(part)
+        assert next(reads).chunk_coords == (0, 0)
         assert expand.call_count <= 2
+        assert next(reads).chunk_coords == (0, 1)
+        assert expand.call_count <= 2
+        assert len(list(reads)) == 30
+        assert expand.call_count <= 32
 
 
 def test_small_interval_axis_reused_for_long_outer_axis() -> None:

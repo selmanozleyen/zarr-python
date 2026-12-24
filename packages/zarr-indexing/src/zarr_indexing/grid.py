@@ -266,7 +266,12 @@ class VaryingDimension:
         Raises `IndexError` if any index lies outside `[0, extent)`.
         """
         arr = _bounded_indices(indices, self.extent)
-        return np.searchsorted(self.cumulative, arr, side="right")
+        # A boundary beyond intp can make NumPy compare large indices as floats.
+        # No representable coordinate can reach those trailing boundaries.
+        ends = self.cumulative
+        if ends[-1] > np.iinfo(np.intp).max:
+            ends = ends[: bisect.bisect_right(ends, np.iinfo(np.intp).max)]
+        return np.searchsorted(ends, arr, side="right")
 
     def with_extent(self, new_extent: int) -> VaryingDimension:
         """Return a copy with the same edges re-clipped to `new_extent`.

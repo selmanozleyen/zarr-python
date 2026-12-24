@@ -1099,8 +1099,18 @@ class GridPartition:
         # Multiple fragments in one chunk may need explicit indices. Build
         # only the current projection, even alongside strided or indexed axes.
         if any(isinstance(axis, IntervalSet) for axis in self.sets):
+            # Reuse an expanded row across adjacent projections without retaining
+            # every row of a large selection.
+            previous: tuple[int, ...] = ()
+            pieces: list[_AxisPiece] = []
             for rows in np.ndindex(self.row_shape):
-                pieces = [self._pieces(a, i) for a, i in zip(self.sets, rows, strict=True)]
+                pieces = [
+                    pieces[d]
+                    if previous and previous[d] == row
+                    else self._pieces(self.sets[d], row)
+                    for d, row in enumerate(rows)
+                ]
+                previous = rows
                 yield self._factorized_projection(pieces, base_cell_maps, unbound_ok)
             return
         pieces_per_set = [

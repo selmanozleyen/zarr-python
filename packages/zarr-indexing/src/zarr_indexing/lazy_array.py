@@ -156,6 +156,7 @@ from typing import TYPE_CHECKING, Any, Protocol, SupportsIndex, cast
 
 import numpy as np
 
+from zarr_indexing._affine import checked_affine
 from zarr_indexing._labels import Labels, match_dimensions
 from zarr_indexing._selector import is_bool_scalar
 from zarr_indexing.boundary import (
@@ -422,9 +423,7 @@ def _partition_out_selection(
             )
         else:
             selectors.append(
-                (output_map.offset + output_map.stride * output_map.index_array.ravel()).astype(
-                    np.intp
-                )
+                checked_affine(output_map.offset, output_map.stride, output_map.index_array.ravel())
             )
     if n_array_maps > 1:
         axes = [
