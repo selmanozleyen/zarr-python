@@ -246,35 +246,38 @@ def _iter_chunk_reads(partition: GridPartition, *, unit_step: bool) -> Iterator[
         yield ChunkRead(projection.chunk_coords, crop, residual, selection)
 
 
+def _axis_groups(
+    axis: StridedSet | IndexedSet | IntervalSet, allow_indices: bool
+) -> Iterator[_AxisGroup]:
+    if isinstance(axis, IndexedSet):
+        raise TypeError("indexed axes require general projections")
+    if isinstance(axis, IntervalSet):
+        rows = axis.pointer[:-1]
+        starts = np.minimum.reduceat(axis.local_start, rows)
+        stops = np.maximum.reduceat(axis.local_start + axis.extent, rows)
+        for row, coord in enumerate(axis.chunk):
+            lo = int(starts[row])
+            yield int(coord), slice(lo, int(stops[row])), _IntervalRow(axis, row, lo, allow_indices)
+    else:
+        for row, coord in enumerate(axis.chunk):
+            lo = int(axis.local_start[row])
+            size = int(axis.extent[row])
+            pos = int(axis.origin[row])
+            yield int(coord), slice(lo, lo + size), ((slice(0, size), slice(pos, pos + size)),)
+
+
 def _boxes(
     axes: Sequence[StridedSet | IndexedSet | IntervalSet], drop: tuple[int, ...]
 ) -> Iterator[ChunkRead]:
-    # Each table already groups fragments by chunk. Take the product of
-    # chunk rows here and defer the product of fragments until placement.
+    # product caches its inputs. A single axis can stream directly.
+    if len(axes) == 1:
+        for coord, crop, runs in _axis_groups(axes[0], True):
+            yield ChunkRead((coord,), (crop,), (runs,))
+        return
+
     # Multiple index arrays would pair coordinates instead of taking their product.
     allow_indices = sum(isinstance(axis, IntervalSet) for axis in axes) == 1
-    columns: list[list[_AxisGroup]] = []
-    for axis in axes:
-        if isinstance(axis, IndexedSet):
-            raise TypeError("indexed axes require general projections")
-        groups: list[_AxisGroup] = []
-        starts = axis.local_start
-        stops = starts + axis.extent
-        if isinstance(axis, IntervalSet):
-            rows = axis.pointer[:-1]
-            starts = np.minimum.reduceat(starts, rows)
-            stops = np.maximum.reduceat(stops, rows)
-        for row, (coord, lo, hi) in enumerate(
-            zip(axis.chunk.tolist(), starts.tolist(), stops.tolist(), strict=True)
-        ):
-            if isinstance(axis, IntervalSet):
-                runs = _IntervalRow(axis, row, lo, allow_indices)
-            else:
-                pos = int(axis.origin[row])
-                runs = ((slice(0, hi - lo), slice(pos, pos + (hi - lo))),)
-            groups.append((coord, slice(lo, hi), runs))
-        columns.append(groups)
-    for combination in product(*columns):
+    for combination in product(*(_axis_groups(axis, allow_indices) for axis in axes)):
         coords, crop, runs = zip(*combination, strict=True)
         if drop:
             runs = tuple(r for d, r in enumerate(runs) if d not in drop)
