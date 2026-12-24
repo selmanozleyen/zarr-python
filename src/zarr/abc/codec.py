@@ -12,7 +12,7 @@ from zarr.core.common import NamedConfig, concurrent_map
 from zarr.core.config import config
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
     from typing import Self
 
     from zarr.abc.store import ByteGetter, ByteSetter, Store
@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from zarr.core.indexing import SelectorTuple
     from zarr.core.metadata import ArrayMetadata
     from zarr.core.metadata.v3 import ChunkGridMetadata
+    from zarr.experimental import GatherRead
+    from zarr.types import AnyAsyncArray
 
 __all__ = [
     "ArrayArrayCodec",
@@ -483,6 +485,20 @@ class CodecPipeline:
             One result per chunk in ``batch_info``.
         """
         ...
+
+    async def read_gather(
+        self, array: AnyAsyncArray, reads: Sequence[GatherRead], *, concurrency: int
+    ) -> None:
+        """Fill all destinations for one array in an experimental gather.
+
+        `concurrency` is this source's share of the gather's chunk workers.
+        Each read carries a lazy storage-grid plan and a destination. A pipeline can handle the batch as a whole, including
+        repeated and overlapping runs. Delegate unsupported batches to
+        `super().read_gather(array, reads, concurrency=concurrency)` to use the default reader.
+        """
+        from zarr.experimental._gather import _execute
+
+        await _execute(((array, r.plan, r.out) for r in reads), limit=concurrency)
 
     @abstractmethod
     async def write(

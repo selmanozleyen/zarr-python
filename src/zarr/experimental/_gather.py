@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import partial
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, cast
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 from numpy.lib.array_utils import byte_bounds
 
+from zarr.abc.codec import CodecPipeline
 from zarr.codecs.sharding import _in_chunk_worker
 from zarr.core._gather import _chunk_jobs, _interleave
 from zarr.core.codec_pipeline import FusedCodecPipeline, _resolve_max_workers
@@ -21,13 +23,30 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
 
     import numpy.typing as npt
-    from zarr_indexing import ChunkPlan, LazyArray
+    from zarr_indexing import ChunkPlan, GridPartition, LazyArray
 
     from zarr.core._gather import _Job, _Read
     from zarr.core.array import AsyncArray
 
 
-__all__ = ["gather", "gather_async"]
+__all__ = ["GatherRead", "gather", "gather_async"]
+
+
+@dataclass(frozen=True, slots=True)
+class GatherRead:
+    """A lazy storage-grid plan and its writable NumPy destination.
+
+    Inspect `plan.transform` without materializing the partition. The
+    destination may be strided and require dtype conversion on assignment.
+    """
+
+    plan: ChunkPlan
+    out: npt.NDArray[Any]
+
+    @property
+    def partition(self) -> GridPartition:
+        """The storage-grid partition, computed on first access."""
+        return self.plan.partition()
 
 
 def _has_overlap(array: npt.NDArray[Any]) -> bool:
@@ -126,19 +145,55 @@ async def gather_async(
                 raise ValueError(f"destination {position} has overlapping elements")
         _check_disjoint(outs)
 
-    await _execute(zip(sources, selections, outs, strict=True))
+    await _execute(zip(sources, selections, outs, strict=True), use_hooks=True)
     return outs
+
+
+async def _read_custom(source: AsyncArray[Any], pairs: list[_Read], limit: int) -> None:
+    from zarr_indexing import dimension_grids_from_chunks, plan_chunks
+
+    grid = source._chunk_grid
+    grids = dimension_grids_from_chunks(
+        grid.chunk_shape if grid.is_regular else grid.chunk_sizes, source.shape
+    )
+    reads = [GatherRead(plan_chunks(view.transform, grids), dest) for view, dest in pairs]
+    await source.codec_pipeline.read_gather(source, reads, concurrency=limit)
 
 
 async def _execute(
     requests: Iterable[tuple[AsyncArray[Any], LazyArray | ChunkPlan, npt.NDArray[Any]]],
+    *,
+    limit: int | None = None,
+    use_hooks: bool = False,
 ) -> None:
     arrays: dict[int, tuple[AsyncArray[Any], list[_Read]]] = {}
     for source, request, out in requests:
         if out.size:
             arrays.setdefault(id(source), (source, []))[1].append((request, out))
 
-    limit = zarr_config.get("async.concurrency") or 1000
+    if limit is None:
+        limit = zarr_config.get("async.concurrency") or 1000
+    if use_hooks and arrays:
+        overrides = [
+            key
+            for key, (a, _) in arrays.items()
+            if type(a.codec_pipeline).read_gather is not CodecPipeline.read_gather
+        ]
+        if overrides:
+            share = max(1, limit // len(arrays))
+            jobs: list[_Job] = [partial(_read_custom, *arrays.pop(key), share) for key in overrides]
+            if arrays:
+                # All default readers must share a single Fused worker cap.
+                remaining = max(1, limit - len(overrides) * share)
+                jobs.append(partial(_execute_default, arrays, remaining))
+            await concurrent_foreach(((job,) for job in jobs), _run, min(limit, len(jobs)))
+            return
+    await _execute_default(arrays, limit)
+
+
+async def _execute_default(
+    arrays: dict[int, tuple[AsyncArray[Any], list[_Read]]], limit: int
+) -> None:
     queues: list[Iterator[_Job | Iterator[_Job]]] = []
     fused: list[Iterator[_Job | Iterator[_Job]]] = []
     workers = limit
