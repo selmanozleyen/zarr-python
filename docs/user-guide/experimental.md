@@ -182,7 +182,8 @@ Each shard worker can issue multiple byte-range requests through
 For unit-stride slices and runs, the reader copies rectangular pieces from
 each storage chunk. Other selections may materialize chunk-local indices.
 With partial decoding, the built-in pipelines skip inner chunks between
-disjoint runs. The reader groups inner chunks by shard and copies their
+disjoint runs at the first sharding level. Nested shards can decode gaps
+inside each requested inner chunk. The reader groups inner chunks by shard and copies their
 selected values directly into the destinations. It can hold the decoded
 chunks of each active shard in memory. When all inner chunks are needed,
 the reader fetches the shard in one request.

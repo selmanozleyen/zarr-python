@@ -142,14 +142,15 @@ async def _execute(
     queues: list[Iterator[_Job | Iterator[_Job]]] = []
     fused: list[Iterator[_Job | Iterator[_Job]]] = []
     workers = limit
+    single_source = len(arrays) == 1
     for source, reads in arrays.values():
         pipeline = source.codec_pipeline
         if type(pipeline) is FusedCodecPipeline:
             if not fused:
                 workers = min(limit, _resolve_max_workers())
-            fused.append(_chunk_jobs(pipeline, source, reads, workers))
+            fused.append(_chunk_jobs(pipeline, source, reads, workers, single_source=single_source))
         else:
-            queues.append(_chunk_jobs(pipeline, source, reads, limit))
+            queues.append(_chunk_jobs(pipeline, source, reads, limit, single_source=single_source))
 
     pending: Iterator[_Job]
     if not queues:
