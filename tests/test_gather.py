@@ -499,6 +499,61 @@ def test_sparse_shard_avoids_bounding_allocation(monkeypatch: pytest.MonkeyPatch
     assert_array_equal(last, DATA[15:16, -1:])
 
 
+@pytest.mark.parametrize("pipeline", ["BatchedCodecPipeline", "FusedCodecPipeline"])
+async def test_nested_shards_decode_each_requested_leaf_once(
+    monkeypatch: pytest.MonkeyPatch, pipeline: str
+) -> None:
+    from zarr.codecs import BytesCodec, ShardingCodec, ZstdCodec
+
+    leaf = ShardingCodec(chunk_shape=(2, 1), codecs=[BytesCodec(), ZstdCodec()])
+    middle = ShardingCodec(chunk_shape=(4, 4), codecs=[leaf], index_location="start")
+    with zarr.config.set({"codec_pipeline.path": f"zarr.core.codec_pipeline.{pipeline}"}):
+        a = zarr.create_array(
+            {}, data=DATA, chunks=(8, 8), shards=(16, 16), serializer=middle, compressors=None
+        )
+        calls = []
+        decode = ZstdCodec._decode_sync
+
+        def observe(*args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            return decode(*args, **kwargs)
+
+        monkeypatch.setattr(ZstdCodec, "_decode_sync", observe)
+        runs = zarr_indexing.Intervals([3, 0, 3], [4, 1, 4])
+        target = np.full((2, 6), -1)
+        await gather_async(
+            [a.lazy[0, :1], a.async_array.lazy[1].oindex[runs], a.lazy[-1, -1:]],
+            out=[target[0, :1], target[1, ::2], target[0, -1:]],
+        )
+        assert_array_equal(target[0], [DATA[0, 0], -1, -1, -1, -1, DATA[-1, -1]])
+        assert_array_equal(target[1], [DATA[1, 3], -1, DATA[1, 0], -1, DATA[1, 3], -1])
+        # Rows 0 and 1 share a leaf in column 0. Only two other leaves are needed.
+        assert len(calls) == 3
+
+
+def test_nested_missing_chunks_in_present_shard() -> None:
+    from zarr.codecs import BytesCodec, ShardingCodec
+
+    inner = ShardingCodec(chunk_shape=(1,), codecs=[BytesCodec()])
+    a = zarr.create_array(
+        {},
+        shape=(16,),
+        chunks=(4,),
+        shards=(8,),
+        dtype="i4",
+        fill_value=7,
+        serializer=inner,
+        compressors=None,
+    )
+    a[0] = 1
+    strict = a.with_config({"read_missing_chunks": False})
+    first, second = gather([strict.lazy[:2], strict.lazy[6:8]])
+    assert_array_equal(first, [1, 7])
+    assert_array_equal(second, [7, 7])
+    with pytest.raises(ChunkNotFoundError, match="c/1"):
+        gather([strict.lazy[8:9]])
+
+
 def test_sparse_missing_shard() -> None:
     a = zarr.create_array({}, shape=(16,), chunks=(2,), shards=(16,), dtype="i4", fill_value=7)
     for result in gather([a.lazy[:2], a.lazy[-2:]]):

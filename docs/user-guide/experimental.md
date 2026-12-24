@@ -181,10 +181,12 @@ Each shard worker can issue multiple byte-range requests through
 `Store.get_ranges`, which has its own concurrency and coalescing settings.
 For unit-stride slices and runs, the reader copies rectangular pieces from
 each storage chunk. Other selections may materialize chunk-local indices.
-With partial decoding, the built-in pipelines skip inner chunks between
-disjoint runs at the first sharding level. Nested shards can decode gaps
-inside each requested inner chunk. The reader groups inner chunks by shard and copies their
-selected values directly into the destinations. It can hold the decoded
+For consecutive sharding codecs, the built-in pipelines plan on the
+deepest independently readable chunk grid. They read the indexes of
+touched shards at each level, then decode each requested leaf once across
+all views of the same array. Store coalescing can still fetch intervening
+bytes. A codec that wraps a whole shard can require decoding that block.
+The reader copies selected values directly into the destinations. It can hold the decoded
 chunks of each active shard in memory. When all inner chunks are needed,
 the reader fetches the shard in one request.
 A strided or fancy selection can still read intervening chunks.
