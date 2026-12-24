@@ -130,9 +130,17 @@ def concurrent_iter[T: tuple[Any, ...], V](
     See https://docs.python.org/3/library/asyncio-task.html#coroutines:
     "Note that simply calling a coroutine will not schedule it to be executed:"
     """
+    return list(_iter_tasks(items, func, limit))
+
+
+def _iter_tasks[T: tuple[Any, ...], V](
+    items: Iterable[T], func: Callable[..., Awaitable[V]], limit: int | None
+) -> Iterator[asyncio.Task[V]]:
     if limit is None:
         # `func` may return any awaitable, which `create_task` would reject.
-        return [asyncio.ensure_future(func(*item)) for item in items]
+        for item in items:
+            yield asyncio.ensure_future(func(*item))
+        return
 
     sem = asyncio.Semaphore(limit)
 
@@ -140,7 +148,27 @@ def concurrent_iter[T: tuple[Any, ...], V](
         async with sem:
             return await func(*item)
 
-    return [asyncio.create_task(run(item)) for item in items]
+    for item in items:
+        yield asyncio.create_task(run(item))
+
+
+async def _cancel_and_drain(futures: Iterable[asyncio.Future[Any]]) -> None:
+    """Cancel every not-yet-done future/task and await its outcome.
+
+    Used to clean up work spawned by a drain loop (`asyncio.as_completed` +
+    `await`) when the loop exits early via exception. Without this, tasks
+    already spawned keep running unattended after the caller has moved on,
+    and an eventual failure surfaces as an unraisable "exception was never
+    retrieved" warning instead of being observed here.
+    """
+    pending = [f for f in futures if not f.done()]
+    if len(pending) == 0:
+        return
+    for f in pending:
+        # A second cancellation could interrupt an async cleanup in progress.
+        if not isinstance(f, asyncio.Task) or not f.cancelling():
+            f.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def concurrent_map[T: tuple[Any, ...], V](
@@ -148,7 +176,17 @@ async def concurrent_map[T: tuple[Any, ...], V](
     func: Callable[..., Awaitable[V]],
     limit: int | None = None,
 ) -> list[V]:
-    return await asyncio.gather(*concurrent_iter(items, func, limit))
+    """Return results in input order, draining sibling tasks on failure or cancellation."""
+    tasks: list[asyncio.Task[V]] = []
+    try:
+        # Keep the tasks already scheduled if iteration or calling func raises.
+        tasks.extend(_iter_tasks(items, func, limit))
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        # gather propagates the first failure while other tasks may still be
+        # decoding or writing into buffers owned by the caller.
+        await _cancel_and_drain(tasks)
+        raise
 
 
 async def concurrent_foreach[T: tuple[Any, ...]](
@@ -169,36 +207,44 @@ async def concurrent_foreach[T: tuple[Any, ...]](
     same event-loop iteration, the exception raised is the one from the
     lowest-numbered worker and the `BaseExceptionGroup` holding every failure
     is attached as its `__cause__`, so nothing is lost from tracebacks and
-    logs. Cancellation of the caller propagates as `CancelledError`.
+    logs. Cancellation of the caller or an individual operation propagates
+    as `CancelledError`.
     """
     if limit < 1:
         raise ValueError(f"limit must be at least 1, got {limit}")
     shared = iter(items)
+    workers: list[asyncio.Task[None]] = []
     failed = False
 
     async def worker() -> None:
         nonlocal failed
         # `next()` on the shared iterator is synchronous, so workers never
         # re-enter it: a worker only yields to the loop while awaiting `func`.
-        while not failed:
-            try:
-                item = next(shared)
-            except StopIteration:
-                return
-            try:
+        try:
+            while not failed:
+                item = next(shared, None)
+                if item is None:
+                    return
                 await func(*item)
-            except BaseException:
-                failed = True
-                raise
+        except BaseException as exc:
+            # TaskGroup treats a cancelled child as a normal exit. Stop its
+            # siblings too so a partially processed batch cannot succeed.
+            if not failed and isinstance(exc, asyncio.CancelledError):
+                for task in workers:
+                    if task is not asyncio.current_task() and not task.cancelling():
+                        task.cancel()
+            failed = True
+            raise
 
     try:
         async with asyncio.TaskGroup() as tg:
-            for _ in range(limit):
-                tg.create_task(worker())
+            workers.extend(tg.create_task(worker()) for _ in range(limit))
     except BaseExceptionGroup as eg:
         if len(eg.exceptions) == 1:
             raise eg.exceptions[0] from None
         raise eg.exceptions[0] from eg
+    if failed:
+        raise asyncio.CancelledError
 
 
 def enum_names[E: Enum](enum: type[E]) -> Iterator[str]:
