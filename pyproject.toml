@@ -369,6 +369,7 @@ ignore = [
 "**/testing/**" = ["S101"]
 
 [tool.mypy]
+mypy_path = "packages/zarr-indexing/src"
 files = ["src", "tests"]
 python_version = "3.12"
 ignore_missing_imports = true
@@ -379,6 +380,12 @@ show_error_context = true
 strict = true
 warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool", "truthy-iterable"]
+
+# Resolve optional indexing types in a checkout. The package checks its own
+# implementation with Pyright.
+[[tool.mypy.overrides]]
+module = "zarr_indexing.*"
+follow_imports = "silent"
 
 # TODO: fix the type errors in these modules and remove them from this list
 [[tool.mypy.overrides]]

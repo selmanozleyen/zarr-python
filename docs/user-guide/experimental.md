@@ -94,6 +94,47 @@ zarr.config.set({"codec_pipeline.max_workers": None})
 On many-core nodes a pool sized to `cpu_count` can oversubscribe workloads that already parallelize at a higher level (e.g. Dask).
 `codec_pipeline.max_workers` only affects `FusedCodecPipeline`; the default `BatchedCodecPipeline` ignores it.
 
+## Lazy indexing with `Array.lazy`
+
+`Array.lazy` and `AsyncArray.lazy` compose selections without reading data.
+Use `await` when materializing a view from an `AsyncArray`. Ordinary `arr[...]`
+remains eager. Lazy indexing is backed by
+[`zarr-indexing`](https://zarr.readthedocs.io/projects/zarr-indexing/). Install a version
+that supports plan executors alongside Zarr to use the accessors. No
+environment variable is required. Zarr checks for it on access to `.lazy`.
+Without a compatible installation, the accessor raises `AttributeError`
+with installation guidance. Installing the package does not switch
+ordinary reads to the lazy executor.
+
+```bash
+# From a checkout until the indexing changes are released
+uv sync --frozen
+uv pip install --no-deps -e packages/zarr-indexing
+```
+
+```python
+view = arr.lazy[10:20, ::2]         # no IO
+view = view[3:5].oindex[:, [0, 4]]  # still no IO
+values = view.result()              # reads; equals arr[13:15, ::2][:, [0, 4]]
+
+# Inside an async function
+view = async_array.lazy[10:20, ::2]
+values = await view[3:5].oindex[:, [0, 4]].result()
+```
+
+A synchronous view also supports `numpy.asarray(view)` and writes through on
+assignment. Asynchronous views are read-only. Await the result before using
+NumPy so a conversion cannot trigger synchronous I/O.
+
+Views follow zarr-indexing's selection rules, which differ from eager indexing:
+
+- `[...]` takes integers and slices only, including negative steps; pass integer arrays through `.oindex`.
+- `.vindex` applies scalar indices first, so `lazy.vindex[0, ..., [1, 2]]` on shape `(2, 3, 4)` has shape `(3, 2)`, not NumPy's `(2, 3)`.
+- Views are partitioned by storage chunk. A sharded read may include unselected inner chunks between runs.
+- On synchronous views, `with_parts()` and `unpartitioned()` change the logical grid exposed by `parts()`. Zarr can schedule reads on a different physical grid. Passing `view.result(parts=tuple(view.parts()))` requests per-part execution, which can serialize reads and fetch a storage chunk more than once.
+- A view does not follow a later `resize`; take a new one.
+- The view inherits Zarr v3 dimension names.
+
 ## `CacheStore`
 
 Zarr Python 3.1.4 adds [`zarr.experimental.cache_store.CacheStore`][], which provides a dual-store caching implementation

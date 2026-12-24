@@ -321,12 +321,34 @@ async def _encode_and_write_as_completed(
         await _cancel_and_drain(chain(write_tasks, encode_futures))
 
 
+async def _read_via_pipeline(
+    pipeline: CodecPipeline,
+    getter: ByteGetter,
+    box: tuple[slice, ...],
+    spec: ArraySpec,
+) -> NDBuffer | None:
+    """Use the ordinary pipeline read for custom implementations and bulk reads."""
+    prototype = spec.prototype
+    shape = tuple(s.stop - s.start for s in box)
+    block = prototype.nd_buffer.empty(
+        shape=shape, dtype=spec.dtype.to_native_dtype(), order=spec.order
+    )
+    results = await pipeline.read(
+        [(getter, spec, box, (slice(None),) * len(box), shape == spec.shape)], block
+    )
+    if not spec.config.read_missing_chunks and results and results[0]["status"] == "missing":
+        return None
+    return block
+
+
 def _single_reader(
-    pipeline: BatchedCodecPipeline,
+    pipeline: CodecPipeline,
 ) -> Callable[[ByteGetter, SelectorTuple, ArraySpec], Awaitable[NDBuffer | None]] | None:
     """Avoid batch scheduling for a single chunk when the codecs allow it."""
     from zarr.codecs.bytes import BytesCodec
 
+    if type(pipeline) is not BatchedCodecPipeline and type(pipeline) is not FusedCodecPipeline:
+        return None
     if pipeline.supports_partial_decode:
         codec = pipeline.array_bytes_codec
         return codec._decode_partial_single if type(codec) is BytesCodec else None
