@@ -197,7 +197,7 @@ def validate_advanced_selection(
 
 def interval_origins(selection: Any, domain: IndexDomain) -> tuple[int, ...]:
     """Rebase only interval axes, preserving literal coordinates on slice axes."""
-    entries = selection if isinstance(selection, tuple) else (selection,)
+    entries: tuple[Any, ...] = selection if isinstance(selection, tuple) else (selection,)
     origins = list(domain.inclusive_min)
     for sel, axis in zip(
         entries, _expanded_axis_walk(entries, domain.ndim, "orthogonal"), strict=True
