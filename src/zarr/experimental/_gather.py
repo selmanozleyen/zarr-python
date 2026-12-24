@@ -140,20 +140,24 @@ async def _execute(
     limit = zarr_config.get("async.concurrency") or 1000
     queues: list[Iterator[_Job | Iterator[_Job]]] = []
     fused: list[Iterator[_Job | Iterator[_Job]]] = []
+    workers = limit
     for source, reads in arrays.values():
         pipeline = source.codec_pipeline
-        target = fused if type(pipeline) is FusedCodecPipeline else queues
-        target.append(_chunk_jobs(pipeline, source, reads, limit))
+        if type(pipeline) is FusedCodecPipeline:
+            if not fused:
+                workers = min(limit, _resolve_max_workers())
+            fused.append(_chunk_jobs(pipeline, source, reads, workers))
+        else:
+            queues.append(_chunk_jobs(pipeline, source, reads, limit))
 
-    workers = min(limit, _resolve_max_workers()) if fused else limit
     pending: Iterator[_Job]
     if not queues:
         limit = workers
     if workers < limit:
         # Keep capacity for other pipelines while the Fused workers are busy.
-        pending = chain(
-            _limited(_schedule(_interleave(fused)), workers), _schedule(_interleave(queues))
-        )
+        fused_jobs = _schedule(_interleave(fused))
+        capped = (partial(_run, first, fused_jobs) for first in islice(fused_jobs, workers))
+        pending = chain(capped, _schedule(_interleave(queues)))
     else:
         queues.extend(fused)
         pending = _schedule(_interleave(queues))
@@ -166,24 +170,12 @@ async def _execute(
         await concurrent_foreach(((job,) for job in jobs), _run, workers)
 
 
-def _limited(jobs: Iterator[_Job], workers: int) -> Iterator[_Job]:
-    async def consume(first: _Job) -> None:
-        await first()
-        for job in jobs:
-            await job()
-
-    for first in islice(jobs, workers):
-        yield partial(consume, first)
-
-
 def _schedule(groups: Iterable[_Job | Iterator[_Job]]) -> Iterator[_Job]:
     """Start independent fetches first, then help finish the remaining shards."""
     active: dict[Iterator[_Job], None] = {}
 
     async def drain(first: _Job, group: Iterator[_Job]) -> None:
-        await first()
-        for job in group:
-            await job()
+        await _run(first, group)
         del active[group]
 
     for group in groups:
@@ -197,5 +189,7 @@ def _schedule(groups: Iterable[_Job | Iterator[_Job]]) -> Iterator[_Job]:
     yield from _interleave(active)
 
 
-async def _run(job: _Job) -> None:
-    await job()
+async def _run(first: _Job, rest: Iterable[_Job] = ()) -> None:
+    await first()
+    for job in rest:
+        await job()
