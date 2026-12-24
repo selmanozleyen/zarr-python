@@ -167,8 +167,8 @@ For separate memory maps of one file, use disjoint byte ranges. For
 interleaved outputs, slice a single mapping so strides can be checked.
 Callers must ensure disjoint writes. Validation can miss file aliases if a
 wrapper hides the backing mapping or a mapped file has been renamed.
-Pass a sequence even for one view, as in `gather([view])`. Views with a
-custom reader or plan executor must use `view.result()` to respect that choice.
+Pass a sequence even for one view, as in `gather([view])`. Use `view.result()` for Array subclasses and views with a custom reader or
+plan executor. Gather cannot safely bypass their indexing behavior.
 
 ```python
 gather([arr.lazy[0:100], arr.lazy[50:150]], out=[batch_x, batch_y])

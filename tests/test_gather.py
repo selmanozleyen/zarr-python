@@ -153,6 +153,17 @@ async def test_gather_mixed_views() -> None:
         assert_array_equal(second, DATA[2:4])
 
 
+def test_gather_does_not_bypass_array_subclasses() -> None:
+    class Scaled(zarr.Array[Any]):
+        def __getitem__(self, selection: Any) -> Any:
+            return np.asarray(super().__getitem__(selection)) * 10
+
+    a = Scaled(make_array().async_array)
+    for view in (a.lazy, zarr_indexing.LazyArray.from_zarr(a)):
+        with pytest.raises(TypeError, match="subclasses"):
+            gather([view])
+
+
 def test_rejects_views_of_other_arrays() -> None:
     with pytest.raises(TypeError, match="Zarr array"):
         gather([zarr_indexing.LazyArray.from_numpy(DATA)[0:2]])
@@ -854,6 +865,32 @@ async def test_completed_shards_released_across_sources(monkeypatch: pytest.Monk
     assert len(refs) == len(arrays)
     for result in results:
         assert_array_equal(result, DATA)
+
+
+async def test_mixed_failure_stops_capped_fused_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    with zarr.config.set({"codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline"}):
+        fused = make_array(compressors=None)
+    other = make_array(compressors=None)
+    ready = asyncio.Event()
+    calls = 0
+    get = MemoryStore.get
+
+    async def hold(self: MemoryStore, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        if self is other.store:
+            ready.set()
+            raise RuntimeError("store failure")
+        calls += 1
+        await ready.wait()
+        return await get(self, *args, **kwargs)
+
+    monkeypatch.setattr(MemoryStore, "get", hold)
+    with zarr.config.set({"async.concurrency": 2, "codec_pipeline.max_workers": 1}):
+        with pytest.raises(RuntimeError, match="store failure"):
+            await gather_async([fused.lazy, other.lazy])
+    assert calls == 1
 
 
 async def test_busy_fused_worker_does_not_block_other_pipeline(

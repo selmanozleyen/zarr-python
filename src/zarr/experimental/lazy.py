@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from zarr.core.array import Array
+from zarr.core.array import Array, AsyncArray
 from zarr.core.sync import sync
 
 if TYPE_CHECKING:
@@ -38,8 +38,8 @@ def _lazy_array_type(error: type[Exception] = AttributeError) -> type[LazyArray]
 
 
 def _source_array(source: object) -> AnyArray:
-    if not isinstance(source, Array):
-        raise TypeError("Expected a lazy view of a Zarr array")
+    if type(source) is not Array or type(source.async_array) is not AsyncArray:
+        raise TypeError("Expected a plain Zarr array. For subclasses use view.result().")
     return source
 
 

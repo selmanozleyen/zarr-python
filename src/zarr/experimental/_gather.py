@@ -189,7 +189,13 @@ async def _execute(
     if workers < limit:
         # Keep capacity for other pipelines while the Fused workers are busy.
         fused_jobs = _schedule(_interleave(fused), workers)
-        capped = (partial(_run, first, fused_jobs) for first in islice(fused_jobs, workers))
+
+        async def run_fused(first: _Job) -> None:
+            await first()
+            while not stop.is_set() and (job := next(fused_jobs, None)) is not None:
+                await job()
+
+        capped = (partial(run_fused, first) for first in islice(fused_jobs, workers))
         pending = chain(capped, _schedule(_interleave(queues), limit))
     else:
         queues.extend(fused)
@@ -201,15 +207,18 @@ async def _execute(
         jobs = chain(iter(initial), pending)
         del initial  # Release the first shard readers as soon as the pool consumes them.
         stop = Event()
+
+        async def run(job: _Job) -> None:
+            try:
+                await job()
+            except BaseException:
+                # The capped Fused loop can take more work before TaskGroup cancels it.
+                stop.set()
+                raise
+
         token = _chunk_stop.set(stop)
         try:
-            await concurrent_foreach(((job,) for job in jobs), _run, workers)
+            await concurrent_foreach(((job,) for job in jobs), run, workers)
         finally:
             stop.set()
             _chunk_stop.reset(token)
-
-
-async def _run(first: _Job, rest: Iterable[_Job] = ()) -> None:
-    await first()
-    for job in rest:
-        await job()
