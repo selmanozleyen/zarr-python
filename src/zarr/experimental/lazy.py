@@ -5,15 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
-
-from zarr.core.array import Array
+from zarr.core.array import Array, AsyncArray
 from zarr.core.sync import sync
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from typing import Never
 
+    import numpy as np
     import numpy.typing as npt
     from zarr_indexing import ChunkPlan, IndexTransform, LazyArray
 
@@ -39,8 +38,8 @@ def _lazy_array_type(error: type[Exception] = AttributeError) -> type[LazyArray]
 
 
 def _source_array(source: object) -> AnyArray:
-    if not isinstance(source, Array):
-        raise TypeError("Expected a lazy view of a Zarr array")
+    if type(source) is not Array or type(source.async_array) is not AsyncArray:
+        raise TypeError("Expected a plain Zarr array. For subclasses use view.result().")
     return source
 
 
@@ -107,15 +106,13 @@ class AsyncLazyArray:
 
     async def result(self) -> npt.NDArray[Any]:
         """Read this selection on the calling event loop."""
-        from zarr.experimental._gather import _execute
+        from zarr.experimental._gather import gather_async
 
-        out = np.empty(self.shape, dtype=self.dtype)
-        await _execute(_source_array(self._view.array).async_array, self._view, out)
-        return out
+        return (await gather_async([self]))[0]
 
 
 def _execute_plan(source: object, plan: ChunkPlan, out: npt.NDArray[Any]) -> None:
-    """Run one synchronous result through the lazy scheduler."""
+    """Run one synchronous result through the same scheduler as gather."""
     from zarr.experimental._gather import _execute
 
-    sync(_execute(_source_array(source).async_array, plan, out))
+    sync(_execute([(_source_array(source).async_array, plan, out)]))
