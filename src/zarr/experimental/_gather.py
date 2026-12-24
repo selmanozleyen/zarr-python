@@ -6,6 +6,7 @@ from functools import partial
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
 
+from zarr.codecs.sharding import _in_chunk_worker
 from zarr.core._gather import _chunk_jobs, _interleave
 from zarr.core.codec_pipeline import FusedCodecPipeline, _resolve_max_workers
 from zarr.core.common import concurrent_foreach
@@ -36,7 +37,11 @@ async def _execute(
         workers = len(initial)
         jobs = chain(initial, pending)
         del initial  # Release the first shard readers as soon as the pool consumes them.
-        await concurrent_foreach(((job,) for job in jobs), _run, workers)
+        token = _in_chunk_worker.set(True)
+        try:
+            await concurrent_foreach(((job,) for job in jobs), _run, workers)
+        finally:
+            _in_chunk_worker.reset(token)
 
 
 def _schedule(groups: Iterable[_Job | Iterator[_Job]]) -> Iterator[_Job]:

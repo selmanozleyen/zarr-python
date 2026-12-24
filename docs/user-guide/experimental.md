@@ -122,6 +122,7 @@ Views follow zarr-indexing's selection rules, which differ from eager indexing:
 - `[...]` takes integers and slices only, including negative steps; pass integer arrays through `.oindex`.
 - `.vindex` applies scalar indices first, so `lazy.vindex[0, ..., [1, 2]]` on shape `(2, 3, 4)` has shape `(3, 2)`, not NumPy's `(2, 3)`.
 - Sharded arrays group reads by shard. The built-in executor plans against inner chunks when the codec supports partial decoding.
+- A chunk worker passes the requested region to the inner pipeline for nested sharding. Each worker reads its nested chunks in sequence. Custom codecs should implement consistent batch and single-chunk methods, since Batched and Fused can use different methods.
 - On synchronous views, `with_parts()` and `unpartitioned()` change the logical grid exposed by `parts()`. Zarr can schedule reads on a different physical grid. Passing `view.result(parts=tuple(view.parts()))` requests per-part execution, which can serialize reads and fetch a storage chunk more than once.
 - A view does not follow a later `resize`; take a new one.
 - The view inherits Zarr v3 dimension names.
