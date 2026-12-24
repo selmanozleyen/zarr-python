@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from zarr_indexing.iteration import ChunkRead
 
     from zarr.abc.codec import CodecPipeline
+    from zarr.codecs.sharding import ShardingCodec
     from zarr.core.array import AsyncArray
     from zarr.core.array_spec import ArraySpec
     from zarr.core.buffer import NDBuffer
@@ -104,10 +105,12 @@ def _chunk_jobs(
         and transform == IndexTransform.identity(transform.domain)
     ):
         sharding = None
+    parents: tuple[ShardingCodec, ...] = ()
     if sharding is None:
         read_single = _single_reader(pipeline) or partial(_read_via_pipeline, pipeline)
         grids: tuple[DimensionGridLike, ...] = grid.dimensions
     else:
+        sharding, parents = sharding._leaf_grid()
         grids = dimension_grids_from_chunks(sharding.chunk_shape, source.shape)
 
     metadata = source.metadata
@@ -161,7 +164,7 @@ def _chunk_jobs(
                 chunk_bytes = prod(sharding.chunk_shape) * source.dtype.itemsize
                 per_job = max(1, (8 << 20) // max(1, chunk_bytes))
                 workers = ceildiv_int(len(groups), min(batch_size, per_job))
-            read = sharding._chunk_reader(getter, spec, set(groups), workers, crops)
+            read = sharding._chunk_reader(getter, spec, set(groups), workers, crops, parents)
 
             sparse = False
 

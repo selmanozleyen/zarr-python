@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from itertools import batched
+from itertools import batched, pairwise
 from threading import Event
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple
 
@@ -1181,6 +1181,20 @@ class ShardingCodec(
 
         return _can_decode_whole_chunks(self.codecs)
 
+    def _leaf_grid(self) -> tuple[ShardingCodec, tuple[ShardingCodec, ...]]:
+        """Follow independently readable shard indexes until a codec needs the whole block."""
+        parents = []
+        leaf = self
+        while len(leaf.codecs) == 1 and type(leaf.codecs[0]) is ShardingCodec:
+            from zarr.core.codec_pipeline import _sharding_codec
+
+            child = _sharding_codec(leaf.codec_pipeline)
+            if child is None:
+                break
+            parents.append(leaf)
+            leaf = child
+        return leaf, tuple(parents)
+
     def _chunk_reader(
         self,
         byte_getter: ByteGetter,
@@ -1188,6 +1202,7 @@ class ShardingCodec(
         coords: set[ChunkCoords],
         workers: int,
         crops: dict[ChunkCoords, tuple[slice, ...]] | None,
+        parents: tuple[ShardingCodec, ...],
     ) -> Callable[[Iterator[ChunkCoords]], Awaitable[Iterable[_DecodedChunk] | None]]:
         """Share one fetch across inner reads, including an absent shard."""
         ready: asyncio.Event | None = None
@@ -1204,7 +1219,10 @@ class ShardingCodec(
             # worker pool cancels the siblings waiting for its result.
             if ready is None:
                 ready = asyncio.Event()
-                shard = await self._load_chunks(byte_getter, shard_spec, coords)
+                if parents:
+                    shard = await self._load_nested_chunks(byte_getter, shard_spec, coords, parents)
+                else:
+                    shard = await self._load_chunks(byte_getter, shard_spec, coords)
                 ready.set()
             else:
                 await ready.wait()
@@ -1250,6 +1268,128 @@ class ShardingCodec(
             return result
 
         return read
+
+    async def _load_nested_chunks(
+        self,
+        getter: ByteGetter,
+        spec: ArraySpec,
+        coords: set[ChunkCoords],
+        parents: tuple[ShardingCodec, ...],
+    ) -> ShardMapping | None:
+        """Resolve only the requested leaves, batching index reads at each depth."""
+        root = parents[0]
+        grid = root._get_chunks_per_shard(spec)
+        source: ByteGetter | Buffer = getter
+        origin = 0
+        if self._is_total_shard(coords, self._get_chunks_per_shard(spec)):
+            shard = await root._load_full_shard_maybe(getter, spec.prototype, grid)
+            if shard is None:
+                return None
+            source, index = shard.buf, shard.index
+        else:
+            root_index = await root._load_shard_index_maybe(getter, grid)
+            if root_index is None:
+                return None
+            index = root_index
+
+        async def fetch(
+            ranges: dict[ChunkCoords, RangeByteRequest], prototype: BufferPrototype, gap: int
+        ) -> ShardMapping | None:
+            if isinstance(source, Buffer):
+                return {c: source[r.start - origin : r.end - origin] for c, r in ranges.items()}
+            # A single index or leaf needs no coalescing or range workers.
+            if len(ranges) == 1:
+                key, byte_range = next(iter(ranges.items()))
+                buf = await source.get(prototype=prototype, byte_range=byte_range)
+                return None if buf is None else {key: buf}
+            return await self._read_ranges(
+                source,
+                prototype,
+                list(ranges.items()),
+                gap,
+                spec.config.sharding_coalesce_max_bytes,
+            )
+
+        empty: dict[ChunkCoords, Buffer] = {}
+
+        async def locate(
+            codec: ShardingCodec, depth: int, wanted: set[ChunkCoords]
+        ) -> dict[ChunkCoords, RangeByteRequest] | None:
+            nonlocal source, origin, locate
+            if depth == 0:
+                return dict(self._pair_chunks_with_byte_ranges(index, wanted))
+
+            parent = parents[depth - 1]
+            shape = codec._get_chunks_per_shard(parent._get_chunk_spec(spec))
+            groups: dict[ChunkCoords, set[ChunkCoords]] = {}
+            for c in wanted:
+                key = tuple(i // n for i, n in zip(c, shape, strict=True))
+                groups.setdefault(key, set()).add(c)
+            spans = await locate(parent, depth - 1, set(groups))
+            if not spans:
+                return spans
+
+            # Index offsets are relative to the enclosing shard. Translate to
+            # store offsets before coalescing requests for siblings.
+            size = codec._shard_index_size(shape)
+            indexes = {}
+            for key, span in spans.items():
+                if span.end - span.start < size:
+                    raise ValueError("Nested shard is too short for its index")
+                start = span.start if codec.index_location == "start" else span.end - size
+                indexes[key] = RangeByteRequest(start, start + size)
+            # Read nearby parents once when even the most distant leaves
+            # in each neighboring pair would fit within the allowed gap.
+            if not isinstance(source, Buffer) and len(spans) > 1:
+                ordered = sorted(spans.values(), key=lambda r: r.start)
+                start, end = ordered[0].start, max(r.end for r in ordered)
+                if end - start <= spec.config.sharding_coalesce_max_bytes and all(
+                    b.end - a.start <= spec.config.sharding_coalesce_max_gap_bytes
+                    for a, b in pairwise(ordered)
+                ):
+                    block = await source.get(
+                        prototype=spec.prototype, byte_range=RangeByteRequest(start, end)
+                    )
+                    if block is None:
+                        return None
+                    source, origin = block, start
+            # For larger spans, avoid fetching payloads between indexes twice.
+            buffers = await fetch(indexes, numpy_buffer_prototype(), 0)
+            if buffers is None:
+                return None
+            result = {}
+            for key, buf in buffers.items():
+                if buf is None:
+                    continue
+                inner = await codec._decode_shard_index(buf, shape)
+                span = spans[key]
+                # _ShardIndex localizes coordinates within its own grid.
+                data_start = size if codec.index_location == "start" else 0
+                data_end = data_start + span.end - span.start - size
+                children = list(groups[key])
+                starts, ends, present = inner.get_chunk_slices_vectorized(np.asarray(children))
+                for c, lo, hi, valid in zip(
+                    children, starts.tolist(), ends.tolist(), present.tolist(), strict=True
+                ):
+                    if valid:
+                        if not data_start <= lo <= hi <= data_end:
+                            raise ValueError("Nested chunk range exceeds its shard")
+                        if lo == hi and codec is self:
+                            # Present empty payloads are valid, but zero-length GETs are not.
+                            empty[c] = spec.prototype.buffer.create_zero_length()
+                        else:
+                            result[c] = RangeByteRequest(span.start + lo, span.start + hi)
+            return result
+
+        try:
+            ranges = await locate(self, len(parents), coords)
+        finally:
+            # The recursive closure would retain the shard buffer until cyclic GC.
+            del locate
+        if ranges is None:
+            return None
+        blocks = await fetch(ranges, spec.prototype, spec.config.sharding_coalesce_max_gap_bytes)
+        return blocks if blocks is None or not empty else {**blocks, **empty}
 
     async def _load_chunks(
         self, byte_getter: ByteGetter, shard_spec: ArraySpec, all_chunk_coords: set[tuple[int, ...]]
@@ -1872,6 +2012,18 @@ class ShardingCodec(
 
         chunk_coord_byte_ranges = self._pair_chunks_with_byte_ranges(shard_index, all_chunk_coords)
 
+        return await self._read_ranges(
+            byte_getter, prototype, chunk_coord_byte_ranges, max_gap_bytes, max_coalesced_bytes
+        )
+
+    @staticmethod
+    async def _read_ranges(
+        byte_getter: ByteGetter,
+        prototype: BufferPrototype,
+        chunk_coord_byte_ranges: list[tuple[ChunkCoords, RangeByteRequest]],
+        max_gap_bytes: int,
+        max_coalesced_bytes: int,
+    ) -> ShardMapping | None:
         if not chunk_coord_byte_ranges:
             return {}
 
