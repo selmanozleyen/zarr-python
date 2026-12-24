@@ -540,9 +540,22 @@ class ShardingCodec(
         _, configuration_parsed = parse_named_configuration(data, "sharding_indexed")
         return cls(**configuration_parsed)  # type: ignore[arg-type]
 
+    def _uses_batch_methods(self) -> bool:
+        return any(
+            type(c).decode is not BaseCodec.decode or type(c).encode is not BaseCodec.encode
+            for c in self.codecs
+        )
+
     @property
     def codec_pipeline(self) -> CodecPipeline:
-        return get_pipeline_class().from_codecs(self.codecs)
+        from zarr.core.codec_pipeline import BatchedCodecPipeline, FusedCodecPipeline
+
+        pipeline = get_pipeline_class()
+        # Fused transforms call single-chunk methods directly. Honor codecs
+        # that implement their encoding or decoding in the batch methods.
+        if pipeline is FusedCodecPipeline and self._uses_batch_methods():
+            pipeline = BatchedCodecPipeline
+        return pipeline.from_codecs(self.codecs)
 
     def _get_inner_pipeline(self, shard_spec: ArraySpec) -> CodecPipeline:
         """The nested pipeline for inner-chunk IO, evolved against the inner
@@ -1628,7 +1641,7 @@ class ShardingCodec(
     def _inner_codecs_sync_capable(self) -> bool:
         # _codec_supports_sync (not bare isinstance) so a nested sharding codec
         # with an async-only inner chain propagates its opt-out outward.
-        return all(_codec_supports_sync(c) for c in self.codecs)
+        return not self._uses_batch_methods() and all(_codec_supports_sync(c) for c in self.codecs)
 
     def _index_codecs_sync_capable(self) -> bool:
         return all(_codec_supports_sync(c) for c in self.index_codecs)
