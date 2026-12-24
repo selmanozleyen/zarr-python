@@ -330,7 +330,9 @@ def test_sharded_reads_keep_pipeline_codec_semantics(
 
 
 @pytest.mark.parametrize("pipeline", ["BatchedCodecPipeline", "FusedCodecPipeline"])
-def test_nested_shard_reads_only_selected_leaf(pipeline: str) -> None:
+def test_nested_shard_reads_bounding_region(pipeline: str) -> None:
+    from zarr_indexing import Intervals
+
     from zarr.codecs import BytesCodec, ShardingCodec, ZstdCodec
 
     inner = ShardingCodec(chunk_shape=(1,), codecs=[BytesCodec(), ZstdCodec()])
@@ -347,6 +349,8 @@ def test_nested_shard_reads_only_selected_leaf(pipeline: str) -> None:
         # Damage the first leaf. Reading the third must not decode the first.
         store["c/0"].as_numpy_array()[0] ^= 255
         assert_array_equal(a.lazy[2:3].result(), [3])
+        runs = Intervals([7, 2], [8, 3])
+        assert_array_equal(a.lazy.oindex[runs].result(), [8, 3])
 
 
 async def test_single_view_starts_io_before_planning_all_chunks(

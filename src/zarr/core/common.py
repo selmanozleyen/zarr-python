@@ -130,9 +130,17 @@ def concurrent_iter[T: tuple[Any, ...], V](
     See https://docs.python.org/3/library/asyncio-task.html#coroutines:
     "Note that simply calling a coroutine will not schedule it to be executed:"
     """
+    return list(_iter_tasks(items, func, limit))
+
+
+def _iter_tasks[T: tuple[Any, ...], V](
+    items: Iterable[T], func: Callable[..., Awaitable[V]], limit: int | None
+) -> Iterator[asyncio.Task[V]]:
     if limit is None:
         # `func` may return any awaitable, which `create_task` would reject.
-        return [asyncio.ensure_future(func(*item)) for item in items]
+        for item in items:
+            yield asyncio.ensure_future(func(*item))
+        return
 
     sem = asyncio.Semaphore(limit)
 
@@ -140,7 +148,8 @@ def concurrent_iter[T: tuple[Any, ...], V](
         async with sem:
             return await func(*item)
 
-    return [asyncio.create_task(run(item)) for item in items]
+    for item in items:
+        yield asyncio.create_task(run(item))
 
 
 async def _cancel_and_drain(futures: Iterable[asyncio.Future[Any]]) -> None:
@@ -168,8 +177,10 @@ async def concurrent_map[T: tuple[Any, ...], V](
     limit: int | None = None,
 ) -> list[V]:
     """Return results in input order, draining sibling tasks on failure or cancellation."""
-    tasks = concurrent_iter(items, func, limit)
+    tasks: list[asyncio.Task[V]] = []
     try:
+        # Keep the tasks already scheduled if iteration or calling func raises.
+        tasks.extend(_iter_tasks(items, func, limit))
         return await asyncio.gather(*tasks)
     except BaseException:
         # gather propagates the first failure while other tasks may still be

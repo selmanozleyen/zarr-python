@@ -142,6 +142,25 @@ async def test_concurrent_map_drains_siblings(error: type[BaseException]) -> Non
     assert finished.is_set()
 
 
+@pytest.mark.parametrize("limit", [None, 2])
+async def test_concurrent_map_input_failure(limit: int | None) -> None:
+    finished = []
+
+    def items() -> Iterable[tuple[int]]:
+        yield (1,)
+        raise OSError("input failed")
+
+    async def work(i: int) -> None:
+        await asyncio.sleep(0)
+        finished.append(i)
+
+    with pytest.raises(OSError, match="input failed"):
+        await concurrent_map(items(), work, limit)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not finished
+
+
 class _Abort(BaseException):
     """A BaseException that is neither KeyboardInterrupt nor SystemExit."""
 
