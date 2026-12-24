@@ -25,7 +25,7 @@ from zarr.core.common import ceildiv_int
 from zarr.errors import ChunkNotFoundError
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Iterator
+    from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 
     import numpy.typing as npt
     from zarr_indexing import ChunkPlan, DimensionGridLike, LazyArray
@@ -39,26 +39,47 @@ if TYPE_CHECKING:
     from zarr.core.common import ChunkCoords
 
 
+type _Read = tuple[LazyArray | ChunkPlan, npt.NDArray[Any]]
+type _Destination = tuple[ChunkRead, npt.NDArray[Any]]
+
+
 type _Job = Callable[[], Awaitable[None]]
+
+
+def _bounding_box(requests: list[_Destination]) -> tuple[slice, ...]:
+    box = requests[0][0].crop
+    if len(requests) == 1:
+        return box
+    return tuple(
+        slice(min(p.crop[d].start for p, _ in requests), max(p.crop[d].stop for p, _ in requests))
+        for d in range(len(box))
+    )
 
 
 def _place(
     block: NDBuffer | None,
-    piece: ChunkRead,
-    out: npt.NDArray[Any],
+    targets: list[_Destination],
     spec: ArraySpec,
-    *,
-    whole: bool = False,
+    box: tuple[slice, ...] | None = None,
 ) -> None:
-    if block is None:
-        shape = tuple(s.stop - s.start for s in piece.crop)
-        fill = np.full((), fill_value_or_default(spec), dtype=spec.dtype.to_native_dtype())
-        values = np.broadcast_to(fill, shape)
-    else:
-        values = block.as_numpy_array()
-        if whole and piece.crop:
-            values = values[piece.crop]
-    piece.place(values, out)
+    """Place a whole or partially decoded chunk into each requesting view."""
+    values = None if block is None else block.as_numpy_array()
+    for piece, dest in targets:
+        if values is None:
+            shape = tuple(s.stop - s.start for s in piece.crop)
+            fill = np.full((), fill_value_or_default(spec), dtype=spec.dtype.to_native_dtype())
+            part = np.broadcast_to(fill, shape)
+        elif box is None:
+            part = values[piece.crop] if piece.crop else values
+        elif box == piece.crop:
+            part = values
+        else:
+            region = tuple(
+                slice(s.start - x.start, s.stop - x.start)
+                for s, x in zip(piece.crop, box, strict=True)
+            )
+            part = values[region]
+        piece.place(part, dest)
 
 
 def _interleave[T](queues: Iterable[Iterator[T]]) -> Iterator[T]:
@@ -81,9 +102,10 @@ def _schedule(groups: Iterable[Iterator[_Job]], limit: int) -> Iterator[_Job]:
 def _chunk_jobs(
     pipeline: CodecPipeline,
     source: AsyncArray[Any],
-    request: LazyArray | ChunkPlan,
-    out: npt.NDArray[Any],
+    reads: Sequence[_Read],
     limit: int,
+    *,
+    single_source: bool,
 ) -> Iterator[Iterator[_Job]]:
     from zarr_indexing import ChunkPlan, IndexTransform, dimension_grids_from_chunks, plan_chunks
     from zarr_indexing.iteration import iter_chunk_reads
@@ -94,23 +116,25 @@ def _chunk_jobs(
     grid = source._chunk_grid
     # Bulk assembly saves per-chunk planning for densely tiled raw shards.
     # Small shards cost less to place directly than to copy through a temporary.
-    transform = request.transform
+    transform = reads[0][0].transform
     if (
         sharding is not None
         and sharding._is_raw_shard
         and grid.is_regular
         and prod(grid.chunk_shape) >= 128 * prod(sharding.chunk_shape)
-        and out.shape == source.shape
+        and len(reads) == 1
+        and reads[0][1].shape == source.shape
         and not any(transform.domain.inclusive_min)
         and transform == IndexTransform.identity(transform.domain)
     ):
         sharding = None
     parents: tuple[ShardingCodec, ...] = ()
+    if sharding is not None:
+        sharding, parents = sharding._leaf_grid()
     if sharding is None:
         read_single = _single_reader(pipeline) or partial(_read_via_pipeline, pipeline)
         grids: tuple[DimensionGridLike, ...] = grid.dimensions
     else:
-        sharding, parents = sharding._leaf_grid()
         grids = dimension_grids_from_chunks(sharding.chunk_shape, source.shape)
 
     metadata = source.metadata
@@ -120,19 +144,15 @@ def _chunk_jobs(
     prototype = default_buffer_prototype()
     # Raw in-memory reads can finish without ever suspending.
     placements = count(1)
-    if isinstance(request, ChunkPlan) and request.dimension_grids == grids:
-        plan = request
-    else:
-        plan = plan_chunks(transform, grids)
-    partition = plan.partition()
-    pieces = iter_chunk_reads(partition)
-    batch_size = max(1, ceildiv_int(len(partition), limit))
+    batch_size = 1
 
     # Lend workers released by sparse or absent shards. Giving every dense shard
     # a full pool would submit many redundant decode jobs.
     spare = 0
 
-    def jobs(coords: tuple[int, ...], groups: dict[tuple[int, ...], ChunkRead]) -> Iterator[_Job]:
+    def jobs(
+        coords: tuple[int, ...], groups: dict[tuple[int, ...], list[_Destination]]
+    ) -> Iterator[_Job]:
         nonlocal spare
         key = metadata.encode_chunk_key(coords)
         spec = _get_chunk_spec(metadata, grid, coords, config, prototype)
@@ -154,7 +174,7 @@ def _chunk_jobs(
                     )
                 )
                 and sharding._partial_inner_codec(spec) is None
-                else {c: targets.crop for c, targets in groups.items()}
+                else {c: _bounding_box(targets) for c, targets in groups.items()}
             )
             # Only native raw reads stream slices without retaining a decoded list.
             workers = 1
@@ -180,9 +200,8 @@ def _chunk_jobs(
                     _place(
                         block,
                         groups[inner_coord],
-                        out,
                         spec,
-                        whole=crops is None,
+                        None if crops is None else crops[inner_coord],
                     )
                     if next(placements) % 128 == 0:
                         await asyncio.sleep(0)
@@ -202,41 +221,64 @@ def _chunk_jobs(
                     spare -= 1
                 yield partial(inner_job, batch)
             return
-        target = groups[()]
+        requests = groups[()]
+        box = _bounding_box(requests)
 
         async def regular_job() -> None:
-            block = await read_single(getter, target.crop, spec)
+            block = await read_single(getter, box, spec)
             if block is None:
                 check_missing()
-            _place(block, target, out, spec)
+            _place(block, requests, spec, box)
             if next(placements) % 128 == 0:
                 await asyncio.sleep(0)
 
         yield regular_job
 
-    if sharding is None:
-        # Prime one worker pool, then batch projection work for point reads.
-        initial = tuple(islice(pieces, limit))
-        for piece in chain(initial, chain.from_iterable(batched(pieces, 128))):
-            yield jobs(piece.chunk_coords, {(): piece})
-        return
-
-    # For long independent axes dispatch each shard as soon as its last
-    # requested leaf is seen. Small plans fit in one projection batch.
-    ends: list[dict[int, int]] = []
-    if len(partition) > 128 and not partition.joint_sets:
-        for dim, axis in zip(grid.dimensions, partition.sets, strict=True):
-            outer = dim.indices_to_chunks(axis.chunk_start)
-            ends.append(dict(zip(outer.tolist(), axis.chunk.tolist(), strict=True)))
-
-    chunks: dict[tuple[int, ...], dict[tuple[int, ...], ChunkRead]] = {}
-    for piece in pieces:
-        coords, inner = sharding._shard_coords(piece.chunk_coords, grid)
-        chunks.setdefault(coords, {})[inner] = piece
-        if ends and all(
-            end[o] == i for end, o, i in zip(ends, coords, piece.chunk_coords, strict=True)
+    chunks: dict[tuple[int, ...], dict[tuple[int, ...], list[_Destination]]] = {}
+    for request, out in reads:
+        # Logical parts can differ from physical chunks, especially inside shards.
+        if isinstance(request, ChunkPlan) and request.dimension_grids == grids:
+            plan = request
+        else:
+            plan = plan_chunks(request.transform, grids)
+        partition = plan.partition()
+        pieces = iter_chunk_reads(partition)
+        if sharding is None and len(reads) == 1:
+            # Batch point projections, but let multiple sources share the
+            # initial window instead of priming a full pool for each one.
+            initial: Iterable[ChunkRead] = islice(pieces, limit)
+            if single_source:
+                initial = tuple(initial)
+            for piece in chain(initial, chain.from_iterable(batched(pieces, 128))):
+                yield jobs(piece.chunk_coords, {(): [(piece, out)]})
+            return
+        # Independent axes visit each shard's last requested leaf in row-major
+        # order. Dispatch that shard immediately, even for disjoint intervals.
+        ends: list[dict[int, int]] = []
+        if (
+            sharding is not None
+            and len(reads) == 1
+            and len(partition) > 128
+            and not partition.joint_sets
         ):
-            yield jobs(coords, chunks.pop(coords))
+            batch_size = max(1, ceildiv_int(len(partition), limit))
+            for dim, axis in zip(grid.dimensions, partition.sets, strict=True):
+                outer = dim.indices_to_chunks(axis.chunk_start)
+                ends.append(dict(zip(outer.tolist(), axis.chunk.tolist(), strict=True)))
 
+        for piece in pieces:
+            if sharding is not None:
+                coords, inner = sharding._shard_coords(piece.chunk_coords, grid)
+            else:
+                coords, inner = piece.chunk_coords, ()
+            chunks.setdefault(coords, {}).setdefault(inner, []).append((piece, out))
+            if ends and all(
+                end[o] == i for end, o, i in zip(ends, coords, piece.chunk_coords, strict=True)
+            ):
+                yield jobs(coords, chunks.pop(coords))
+
+    # Joint point coordinates and multiple views may revisit a shard.
+    if sharding is not None and chunks:
+        batch_size = max(1, ceildiv_int(sum(map(len, chunks.values())), limit))
     for coord, groups in chunks.items():
         yield jobs(coord, groups)
