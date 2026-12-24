@@ -407,6 +407,7 @@ class _Source:
 
     array: Any
     reader: Any
+    plan_executor: Any
     grids: Any
 
     def __eq__(self, other: object) -> bool:
@@ -414,15 +415,16 @@ class _Source:
             isinstance(other, _Source)
             and self.array is other.array
             and self.reader is other.reader
+            and self.plan_executor is other.plan_executor
             and self.grids is other.grids
         )
 
     def __hash__(self) -> int:
-        return hash((id(self.array), id(self.reader), id(self.grids)))
+        return hash((id(self.array), id(self.reader), id(self.plan_executor), id(self.grids)))
 
     @classmethod
     def of(cls, view: LazyArray) -> _Source:
-        return cls(view.array, view.reader, view._parts)
+        return cls(view.array, view.reader, view.plan_executor, view._parts)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -449,6 +451,7 @@ class _Piece:
             IndexTransform.identity(self.chunk_domain),
             self.source.grids,
             self.source.reader,
+            self.source.plan_executor,
         )
 
 

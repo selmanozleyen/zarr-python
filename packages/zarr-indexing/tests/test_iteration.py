@@ -15,7 +15,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from zarr_indexing import LazyArray, ReadContext, basic_reader, iteration
+from zarr_indexing import ChunkPlan, LazyArray, ReadContext, basic_reader, iteration
 from zarr_indexing.iteration import (
     iter_by_chunk,
     iter_filled,
@@ -814,6 +814,25 @@ def test_scalar_placement_preserves_string_dtype() -> None:
     out = np.empty((), dtype="V3")
     list(iter_filled([(view, out)]))
     assert out.tobytes() == b"abc"
+
+
+def test_chunks_are_shared_only_with_the_same_plan_executor() -> None:
+    calls: list[ChunkPlan] = []
+
+    def execute(source: Any, plan: ChunkPlan, out: Any) -> None:
+        calls.append(plan)
+        basic_reader.read_into(source, ReadContext(plan.transform), out)
+
+    def other(source: Any, plan: ChunkPlan, out: Any) -> None:
+        execute(source, plan, out)
+
+    view = LazyArray(ARRAY).with_parts(ARRAY.shape)
+    first = view.with_plan_executor(execute)
+    second = view.with_plan_executor(other)
+    results = list(iter_values([first[:3], first[1:4], second[2:5]]))
+    assert len(calls) == 2
+    for i, result in enumerate(results):
+        np.testing.assert_array_equal(result, ARRAY[i : i + 3])
 
 
 def test_chunk_read_preserves_scalar_object() -> None:
