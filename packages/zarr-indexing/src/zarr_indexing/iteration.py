@@ -72,6 +72,7 @@ from zarr_indexing.chunk_resolution import (
     plan_chunks,
 )
 from zarr_indexing.domain import IndexDomain
+from zarr_indexing.intervals import concat_ranges
 from zarr_indexing.lazy_array import LazyArray, _partition_out_selection
 from zarr_indexing.reader import (
     _decompose_basic,
@@ -109,7 +110,32 @@ type Selection = LazyArray | Mapping[str, LazyArray] | SelectionPlan
 """A declared selection: one view, a mapping of names to views, or a plan of either."""
 
 
-type _AxisRuns = tuple[tuple[slice, slice], ...]
+@dataclass(frozen=True, slots=True)
+class _IntervalRow:
+    """Resolve one chunk's intervals only when copying into the result."""
+
+    axis: IntervalSet
+    row: int
+    start: int
+    allow_indices: bool
+
+    def __iter__(
+        self,
+    ) -> Iterator[tuple[slice, slice] | tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]]:
+        span = self.axis.run(self.row)
+        starts = self.axis.local_start[span]
+        lengths = self.axis.extent[span]
+        origins = self.axis.origin[span]
+        if self.allow_indices and lengths.size >= 256 and lengths.max() <= 32:
+            local = starts - self.start
+            yield concat_ranges(local, local + lengths), concat_ranges(origins, origins + lengths)
+            return
+        for start, n, pos in zip(starts.tolist(), lengths.tolist(), origins.tolist(), strict=True):
+            offset = start - self.start
+            yield slice(offset, offset + n), slice(pos, pos + n)
+
+
+type _AxisRuns = _IntervalRow | tuple[tuple[slice, slice], ...]
 type _AxisGroup = tuple[int, slice, _AxisRuns]
 
 
@@ -194,10 +220,11 @@ def _box_drops(partition: GridPartition) -> tuple[int, ...] | None:
     if len(dims) - len(drop) != len(shape):
         return None
 
-    # For hundreds of tiny copies per chunk, use vectorized indexing.
-    # Bound the expansion along the interval axes to keep long runs compact.
+    # One-dimensional results can use temporary indices during placement.
+    # For fragmented outer products, keep the general projection path.
     if (
-        runs
+        len(shape) > 1
+        and runs
         and prod(a.extent.size for a in runs) >= 256 * prod(a.chunk.size for a in runs)
         and prod(int(a.extent.max(initial=0)) for a in runs) <= 32
     ):
@@ -225,21 +252,27 @@ def _boxes(
 ) -> Iterator[ChunkRead]:
     # Each table already groups fragments by chunk. Take the product of
     # chunk rows here and defer the product of fragments until placement.
+    # Multiple index arrays would pair coordinates instead of taking their product.
+    allow_indices = len(axes) - len(drop) == 1
     columns: list[list[_AxisGroup]] = []
     for axis in axes:
         if isinstance(axis, IndexedSet):
             raise TypeError("indexed axes require general projections")
         groups: list[_AxisGroup] = []
-        starts = axis.local_start.tolist()
-        stops = (axis.local_start + axis.extent).tolist()
-        origins = axis.origin.tolist()
-        for row, coord in enumerate(axis.chunk.tolist()):
-            span = axis.run(row) if isinstance(axis, IntervalSet) else slice(row, row + 1)
-            lo, hi = min(starts[span]), max(stops[span])
-            runs = tuple(
-                (slice(a - lo, b - lo), slice(pos, pos + (b - a)))
-                for a, b, pos in zip(starts[span], stops[span], origins[span], strict=True)
-            )
+        starts = axis.local_start
+        stops = starts + axis.extent
+        if isinstance(axis, IntervalSet):
+            rows = axis.pointer[:-1]
+            starts = np.minimum.reduceat(starts, rows)
+            stops = np.maximum.reduceat(stops, rows)
+        for row, (coord, lo, hi) in enumerate(
+            zip(axis.chunk.tolist(), starts.tolist(), stops.tolist(), strict=True)
+        ):
+            if isinstance(axis, IntervalSet):
+                runs = _IntervalRow(axis, row, lo, allow_indices)
+            else:
+                pos = int(axis.origin[row])
+                runs = ((slice(0, hi - lo), slice(pos, pos + (hi - lo))),)
             groups.append((coord, slice(lo, hi), runs))
         columns.append(groups)
     for combination in product(*columns):
@@ -415,6 +448,7 @@ class _Source:
 
     array: Any
     reader: Any
+    plan_executor: Any
     grids: Any
 
     def __eq__(self, other: object) -> bool:
@@ -422,15 +456,16 @@ class _Source:
             isinstance(other, _Source)
             and self.array is other.array
             and self.reader is other.reader
+            and self.plan_executor is other.plan_executor
             and self.grids is other.grids
         )
 
     def __hash__(self) -> int:
-        return hash((id(self.array), id(self.reader), id(self.grids)))
+        return hash((id(self.array), id(self.reader), id(self.plan_executor), id(self.grids)))
 
     @classmethod
     def of(cls, view: LazyArray) -> _Source:
-        return cls(view.array, view.reader, view._parts)
+        return cls(view.array, view.reader, view.plan_executor, view._parts)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -457,6 +492,7 @@ class _Piece:
             IndexTransform.identity(self.chunk_domain),
             self.source.grids,
             self.source.reader,
+            self.source.plan_executor,
         )
 
 

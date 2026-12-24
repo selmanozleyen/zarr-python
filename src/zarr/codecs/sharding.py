@@ -28,8 +28,11 @@ from zarr.abc.store import (
     _store_supports_sync_io,
 )
 from zarr.codecs._deprecated_enum import _coerce_enum_input, _DeprecatedStrEnumMeta
+from zarr.codecs.blosc import BloscCodec
 from zarr.codecs.bytes import BytesCodec
 from zarr.codecs.crc32c_ import Crc32cCodec
+from zarr.codecs.gzip import GzipCodec
+from zarr.codecs.zstd import ZstdCodec
 from zarr.core.array_spec import ArrayConfig, ArraySpec
 from zarr.core.buffer import (
     Buffer,
@@ -78,7 +81,7 @@ from zarr.storage._common import StorePath
 from zarr.storage._utils import _normalize_byte_range_index
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Awaitable, Callable, Iterator
     from typing import Self
 
     from zarr.core.common import JSON
@@ -105,7 +108,7 @@ class ShardingCodecIndexLocation(metaclass=_DeprecatedStrEnumMeta):
 
 
 SubchunkWriteOrder = Literal["morton", "unordered", "lexicographic", "colexicographic"]
-SUBCHUNK_WRITE_ORDER: Final[tuple[str, str, str, str]] = (
+SUBCHUNK_WRITE_ORDER: Final[tuple[SubchunkWriteOrder, ...]] = (
     "morton",
     "unordered",
     "lexicographic",
@@ -627,8 +630,9 @@ class ShardingCodec(
         if isinstance(chunk_grid, RegularChunkGridMetadata):
             edges_per_dim: tuple[tuple[int, ...], ...] = tuple((s,) for s in chunk_grid.chunk_shape)
         elif isinstance(chunk_grid, RectilinearChunkGridMetadata):
+            # One size per run of equal edges, not one per chunk.
             edges_per_dim = tuple(
-                (s,) if isinstance(s, int) else s for s in chunk_grid.chunk_shapes
+                (s,) if isinstance(s, int) else s.sizes for s in chunk_grid.chunk_shapes
             )
         else:
             raise TypeError(
@@ -1098,35 +1102,63 @@ class ShardingCodec(
         )
         return outer, inner
 
-    async def _decode_chunks(
-        self, byte_getter: ByteGetter, shard_spec: ArraySpec, coords: set[tuple[int, ...]]
-    ) -> dict[tuple[int, ...], NDBuffer | None] | None:
-        """Decode selected inner chunks without allocating the space between them."""
-        shard = await self._load_chunks(byte_getter, shard_spec, coords)
-        if shard is None:
-            return None
-        spec = self._get_chunk_spec(shard_spec)
-        if self._inner_codecs_sync_capable() and all(
-            type(c).decode is BaseCodec.decode for c in self.codecs
-        ):
-            transform = self._get_inner_chunk_transform(shard_spec)
+    @property
+    def _is_raw_shard(self) -> bool:
+        return len(self.codecs) == 1 and type(self.codecs[0]) is BytesCodec
 
-            def decode() -> dict[tuple[int, ...], NDBuffer | None]:
+    def _chunk_reader(
+        self, byte_getter: ByteGetter, shard_spec: ArraySpec, coords: set[tuple[int, ...]]
+    ) -> Callable[
+        [tuple[tuple[int, ...], ...]], Awaitable[dict[tuple[int, ...], NDBuffer | None] | None]
+    ]:
+        """Share one fetch across inner reads, including an absent shard."""
+        fetch: asyncio.Task[ShardMapping | None] | None = None
+        spec = self._get_chunk_spec(shard_spec)
+        transform = (
+            self._get_inner_chunk_transform(shard_spec)
+            # Only fuse known codecs. Nested shards and custom subclasses
+            # must go through the inner pipeline to preserve decode overrides.
+            if all(
+                type(c) in (BytesCodec, BloscCodec, ZstdCodec, GzipCodec, Crc32cCodec)
+                and type(c).decode is BaseCodec.decode
+                for c in self.codecs
+            )
+            else None
+        )
+
+        async def read(
+            batch: tuple[tuple[int, ...], ...],
+        ) -> dict[tuple[int, ...], NDBuffer | None] | None:
+            nonlocal fetch
+            if len(batch) == len(coords):
+                shard = await self._load_chunks(byte_getter, shard_spec, coords)
+            else:
+                # Share failures too, so no waiter retries a failed fetch.
+                if fetch is None:
+                    fetch = asyncio.create_task(self._load_chunks(byte_getter, shard_spec, coords))
+                shard = await fetch
+            if shard is None:
+                return None
+            if transform is None:
+                # Keep the outer worker budget even when the pipeline batches
+                # multiple decodes concurrently.
+                pipeline = self._get_inner_pipeline(shard_spec)
+                blocks = {}
+                for c in batch:
+                    (blocks[c],) = await pipeline.decode([(shard.get(c), spec)])
+                return blocks
+
+            def decode(data: ShardMapping) -> dict[tuple[int, ...], NDBuffer | None]:
                 return {
-                    coord: None
-                    if (buf := shard.get(coord)) is None
-                    else transform.decode_chunk(buf, spec)
-                    for coord in coords
+                    c: None if (buf := data.get(c)) is None else transform.decode_chunk(buf, spec)
+                    for c in batch
                 }
 
-            if len(self.codecs) == 1 and type(self.codecs[0]) is BytesCodec:
-                return decode()
-            return await asyncio.to_thread(decode)
+            if self._is_raw_shard:
+                return decode(shard)
+            return await asyncio.to_thread(decode, shard)
 
-        blocks = await self._get_inner_pipeline(shard_spec).decode(
-            [(shard.get(coord), spec) for coord in coords]
-        )
-        return dict(zip(coords, blocks, strict=True))
+        return read
 
     async def _load_chunks(
         self, byte_getter: ByteGetter, shard_spec: ArraySpec, all_chunk_coords: set[tuple[int, ...]]
@@ -1353,12 +1385,6 @@ class ShardingCodec(
             chunk_grid=ChunkGrid.from_sizes(shard_shape, chunk_shape),
         )
 
-        out = shard_spec.prototype.nd_buffer.empty(
-            shape=indexer.shape,
-            dtype=shard_spec.dtype.to_native_dtype(),
-            order=shard_spec.order,
-        )
-
         indexed_chunks = list(indexer)
         all_chunk_coords = {chunk_coords for chunk_coords, *_ in indexed_chunks}
 
@@ -1390,6 +1416,12 @@ class ShardingCodec(
             if partial is None:
                 return None
             shard_dict = partial
+
+        out = shard_spec.prototype.nd_buffer.empty(
+            shape=indexer.shape,
+            dtype=shard_spec.dtype.to_native_dtype(),
+            order=shard_spec.order,
+        )
 
         # Decode each needed inner chunk and scatter into out (statuses
         # discarded: missing inner chunks fill, see _decode_sync).

@@ -2,34 +2,31 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from functools import partial
+from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from numpy.lib.array_utils import byte_bounds
 
-from zarr.core._gather import _read_array
+from zarr.core._gather import _chunk_jobs, _interleave
+from zarr.core.codec_pipeline import FusedCodecPipeline, _resolve_max_workers
 from zarr.core.common import concurrent_foreach
 from zarr.core.config import config as zarr_config
 from zarr.core.sync import sync
-from zarr.experimental.lazy import AsyncLazyArray, _source_array
+from zarr.experimental.lazy import AsyncLazyArray, _execute_plan, _lazy_array_type, _source_array
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
     import numpy.typing as npt
     from zarr_indexing import ChunkPlan, LazyArray
 
+    from zarr.core._gather import _Job, _Read
     from zarr.core.array import AsyncArray
 
 
 __all__ = ["gather", "gather_async"]
-
-
-@dataclass(frozen=True, slots=True)
-class _Read:
-    plan: ChunkPlan
-    out: npt.NDArray[Any]
 
 
 def _has_overlap(array: npt.NDArray[Any]) -> bool:
@@ -76,10 +73,9 @@ def gather(
     array of the view's shape, which can be a region of a larger one, such as one
     batch buffer shared by several arrays. Values are converted to its dtype as by
     assignment. Elements must not overlap within or between destinations.
-    Without `out`, new arrays are returned. Views with a custom reader must
+    Without `out`, new arrays are returned. Views with a custom reader or executor must
     be materialized separately with `view.result()`.
 
-    The experimental flag is needed to create views with `.lazy` only.
     """
     return sync(gather_async(views, out=out))
 
@@ -87,8 +83,9 @@ def gather(
 async def gather_async(
     views: Sequence[LazyArray | AsyncLazyArray], *, out: Sequence[npt.NDArray[Any]] | None = None
 ) -> list[npt.NDArray[Any]]:
-    """The asynchronous form of [`gather`][zarr.experimental.gather.gather]."""
-    from zarr_indexing import BasicReader, LazyArray
+    """The asynchronous form of [`gather`][zarr.experimental.gather]."""
+    LazyArray = _lazy_array_type()
+    from zarr_indexing import BasicReader
 
     if isinstance(cast(object, views), LazyArray | AsyncLazyArray):
         raise TypeError("gather expects a sequence of views. For one view use gather([view]).")
@@ -97,9 +94,14 @@ async def gather_async(
     for view in selections:
         if not isinstance(view, LazyArray):
             raise TypeError("gather expects a sequence of lazy views")
-        array = _source_array(view)
-        if type(view.reader) is not BasicReader:
-            raise TypeError("gather does not support custom readers. Use view.result() instead.")
+        array = _source_array(view.array)
+        executor = view.plan_executor
+        if type(view.reader) is not BasicReader or (
+            executor is not None and executor is not _execute_plan
+        ):
+            raise TypeError(
+                "gather does not support custom readers or executors. Use view.result() instead."
+            )
         sources.append(array.async_array)
 
     if out is None:
@@ -123,29 +125,77 @@ async def gather_async(
                 raise ValueError(f"destination {position} has overlapping elements")
         _check_disjoint(outs)
 
-    arrays: dict[int, tuple[AsyncArray[Any], list[tuple[LazyArray, npt.NDArray[Any]]]]] = {}
-    for source, view, destination in zip(sources, selections, outs, strict=True):
-        if destination.size:
-            arrays.setdefault(id(source), (source, []))[1].append((view, destination))
-    if not arrays:
-        return outs
-
-    # Split the configured budget between active sources, then between chunks.
-    limit = zarr_config.get("async.concurrency") or 1000
-    workers = min(limit, len(arrays))
-    per_source = limit // workers
-
-    async def read_source(
-        source: AsyncArray[Any], pairs: list[tuple[LazyArray, npt.NDArray[Any]]]
-    ) -> None:
-        from zarr_indexing import dimension_grids_from_chunks, plan_chunks
-
-        grid = source._chunk_grid
-        grids = dimension_grids_from_chunks(
-            grid.chunk_shape if grid.is_regular else grid.chunk_sizes, source.shape
-        )
-        reads = [_Read(plan_chunks(view.transform, grids), dest) for view, dest in pairs]
-        await _read_array(source.codec_pipeline, source, reads, per_source)
-
-    await concurrent_foreach(arrays.values(), read_source, workers)
+    await _execute(zip(sources, selections, outs, strict=True))
     return outs
+
+
+async def _execute(
+    requests: Iterable[tuple[AsyncArray[Any], LazyArray | ChunkPlan, npt.NDArray[Any]]],
+) -> None:
+    arrays: dict[int, tuple[AsyncArray[Any], list[_Read]]] = {}
+    for source, request, out in requests:
+        if out.size:
+            arrays.setdefault(id(source), (source, []))[1].append((request, out))
+
+    limit = zarr_config.get("async.concurrency") or 1000
+    queues: list[Iterator[_Job | Iterator[_Job]]] = []
+    fused: list[Iterator[_Job | Iterator[_Job]]] = []
+    for source, reads in arrays.values():
+        pipeline = source.codec_pipeline
+        target = fused if type(pipeline) is FusedCodecPipeline else queues
+        target.append(_chunk_jobs(pipeline, source, reads, limit))
+
+    workers = min(limit, _resolve_max_workers()) if fused else limit
+    pending: Iterator[_Job]
+    if not queues:
+        limit = workers
+    if workers < limit:
+        # Keep capacity for other pipelines while the Fused workers are busy.
+        pending = chain(
+            _limited(_schedule(_interleave(fused)), workers), _schedule(_interleave(queues))
+        )
+    else:
+        queues.extend(fused)
+        pending = _schedule(_interleave(queues))
+    # Avoid creating hundreds of idle tasks for a one-chunk selection.
+    initial = list(islice(pending, limit))
+    if initial:
+        workers = len(initial)
+        jobs = chain(initial, pending)
+        del initial  # Release the first shard readers as soon as the pool consumes them.
+        await concurrent_foreach(((job,) for job in jobs), _run, workers)
+
+
+def _limited(jobs: Iterator[_Job], workers: int) -> Iterator[_Job]:
+    async def consume(first: _Job) -> None:
+        await first()
+        for job in jobs:
+            await job()
+
+    for first in islice(jobs, workers):
+        yield partial(consume, first)
+
+
+def _schedule(groups: Iterable[_Job | Iterator[_Job]]) -> Iterator[_Job]:
+    """Start independent fetches first, then help finish the remaining shards."""
+    active: dict[Iterator[_Job], None] = {}
+
+    async def drain(first: _Job, group: Iterator[_Job]) -> None:
+        await first()
+        for job in group:
+            await job()
+        del active[group]
+
+    for group in groups:
+        if callable(group):
+            yield group
+            continue
+        active[group] = None
+        yield partial(drain, next(group), group)
+    # _interleave snapshots the active groups. All workers advance these
+    # iterators synchronously on the same loop, so each job runs once.
+    yield from _interleave(active)
+
+
+async def _run(job: _Job) -> None:
+    await job()

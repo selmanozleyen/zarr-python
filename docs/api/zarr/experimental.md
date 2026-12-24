@@ -13,3 +13,5 @@ Experimental functionality is not stable and may change or be removed at any poi
 ## Functions
 
 ::: zarr.experimental.gather
+
+::: zarr.experimental.gather_async

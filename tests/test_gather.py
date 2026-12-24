@@ -18,8 +18,6 @@ from zarr.storage import LoggingStore, MemoryStore
 from zarr.testing.strategies import rectilinear_arrays, sharded_arrays, simple_arrays
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     from zarr.types import AnyArray
 
 zarr_indexing = pytest.importorskip("zarr_indexing")
@@ -35,12 +33,6 @@ any_array = st.one_of(
     sharded_arrays(shapes=npst.array_shapes(min_dims=1, max_dims=3, min_side=1, max_side=8)),
 )
 DATA = np.arange(17 * 13, dtype="int32").reshape(17, 13)
-
-
-@pytest.fixture(autouse=True)
-def lazy_enabled() -> Iterator[None]:
-    with zarr.config.set({"experimental_lazy_indexing": True}):
-        yield
 
 
 def make_array(store: Any = None, **kwargs: Any) -> AnyArray:
@@ -68,7 +60,7 @@ def test_matches_result(data: st.DataObject) -> None:
     zarray = data.draw(any_array)
     picked = data.draw(st.lists(views(zarray), min_size=1, max_size=4))
     for got, view in zip(gather(picked), picked, strict=True):
-        assert_array_equal(got, view.result())
+        assert_array_equal(got, view.with_reader(zarr_indexing.basic_reader).result())
 
 
 def test_several_arrays() -> None:
@@ -149,13 +141,12 @@ def test_empty_and_scalar_views() -> None:
     assert scalar == DATA[4, 5]
 
 
-async def test_gather_existing_views_after_opt_in() -> None:
+async def test_gather_mixed_views() -> None:
     arr = make_array()
     views = (arr.lazy[0:2], arr.async_array.lazy[2:4])
-    with zarr.config.set({"experimental_lazy_indexing": False}):
-        for first, second in (gather(views), await gather_async(views)):
-            assert_array_equal(first, DATA[:2])
-            assert_array_equal(second, DATA[2:4])
+    for first, second in (gather(views), await gather_async(views)):
+        assert_array_equal(first, DATA[:2])
+        assert_array_equal(second, DATA[2:4])
 
 
 def test_rejects_views_of_other_arrays() -> None:
@@ -485,6 +476,7 @@ def test_rectilinear_shards() -> None:
     data = np.arange(24)
     with zarr.config.set({"array.rectilinear_chunks": True}):
         arr = zarr.create_array({}, data=data, chunks=(2,), shards=[[4, 12, 8]])
+    assert_array_equal(arr.lazy[23:10:-2].result(), data[23:10:-2])
     first, last = gather([arr.lazy[2:18], arr.lazy[23:10:-2]])
     assert_array_equal(first, data[2:18])
     assert_array_equal(last, data[23:10:-2])
@@ -569,3 +561,205 @@ async def test_workers_stop_before_return(monkeypatch: pytest.MonkeyPatch, cance
             assert np.all(out == -1)
         finally:
             release.set()
+
+
+@pytest.mark.parametrize("large_first", [False, True])
+@pytest.mark.parametrize("shards", [None, (8, 8)])
+async def test_workers_reused_after_small_sources_finish(
+    monkeypatch: pytest.MonkeyPatch, large_first: bool, shards: tuple[int, int] | None
+) -> None:
+    import asyncio
+
+    store = MemoryStore()
+    large = make_array(store=store, shards=shards)
+    small = make_array()
+    views = [large.lazy[:], small.lazy[:1]]
+    expected = [DATA, DATA[:1]]
+    if not large_first:
+        views.reverse()
+        expected.reverse()
+
+    get = store.get
+    available = asyncio.Event()
+    active = peak = 0
+
+    async def hold(*args: Any, **kwargs: Any) -> Any:
+        nonlocal active, peak
+        active += 1
+        peak = max(active, peak)
+        if active == 3:
+            available.set()
+        try:
+            await asyncio.wait_for(available.wait(), timeout=3)
+            return await get(*args, **kwargs)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(store, "get", hold)
+    with zarr.config.set({"async.concurrency": 3}):
+        results = await gather_async(views)
+    assert peak == 3
+    for result, want in zip(results, expected, strict=True):
+        assert_array_equal(result, want)
+
+
+async def test_shared_shard_decodes_use_idle_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from zarr.codecs import ZstdCodec
+
+    store = LoggingStore(store=MemoryStore())
+    source = zarr.create_array(
+        store, data=DATA, chunks=(4, 4), shards=(20, 16), compressors=ZstdCodec()
+    )
+    small = make_array(compressors=None)
+    store.counter.clear()
+    lock = threading.Lock()
+    ready = threading.Event()
+    active = peak = calls = 0
+    decode = ZstdCodec._decode_sync
+
+    def observe(self: ZstdCodec, *args: Any, **kwargs: Any) -> Any:
+        nonlocal active, peak, calls
+        with lock:
+            active += 1
+            calls += 1
+            peak = max(peak, active)
+            if active == 2:
+                ready.set()
+        try:
+            assert ready.wait(timeout=3)
+            return decode(self, *args, **kwargs)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(ZstdCodec, "_decode_sync", observe)
+    with zarr.config.set({"async.concurrency": 2}):
+        whole, other, repeated = await gather_async(
+            [source.lazy[:], small.lazy[:1], source.lazy[:4]]
+        )
+    assert peak == 2
+    assert calls == 20
+    assert store.counter["get"] == 1
+    assert_array_equal(whole, DATA)
+    assert_array_equal(other, DATA[:1])
+    assert_array_equal(repeated, DATA[:4])
+
+
+async def test_worker_count_limited_by_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    from zarr.core.common import concurrent_foreach
+    from zarr.experimental import _gather
+
+    batched_array = make_array()
+    view = batched_array.lazy[:1, :1]
+    limits = []
+
+    async def record(items: Any, func: Any, limit: int) -> None:
+        limits.append(limit)
+        await concurrent_foreach(items, func, limit)
+
+    monkeypatch.setattr(_gather, "concurrent_foreach", record)
+    with zarr.config.set({"async.concurrency": None}):
+        (result,) = await gather_async([view])
+    assert_array_equal(result, DATA[:1, :1])
+    assert limits == [1]
+    with zarr.config.set(
+        {
+            "codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline",
+            "codec_pipeline.max_workers": 1,
+            "async.concurrency": 4,
+        }
+    ):
+        for shards in (None, (20, 16)):
+            source = make_array(shards=shards)
+            (result,) = await gather_async([source.lazy[:]])
+            assert_array_equal(result, DATA)
+        # One Fused view should not serialize the independent Batched source.
+        results = await gather_async([source.lazy[:1], batched_array.lazy[:]])
+        assert_array_equal(results[1], DATA)
+    assert limits == [1, 1, 1, 4]
+
+
+@pytest.mark.parametrize("shards", [None, (8, 8)])
+def test_logical_parts_can_differ_from_storage(shards: tuple[int, ...] | None) -> None:
+    a = make_array(shards=shards)
+    runs = zarr_indexing.Intervals([8, 1, 8], [11, 6, 11])
+    view = a.lazy.oindex[runs, 2:9]
+    expected = DATA[np.r_[8:11, 1:6, 8:11], 2:9]
+    for v in (view.with_parts((3, 5)), view.unpartitioned()):
+        assert_array_equal(v.result(), expected)
+        assert_array_equal(gather([v])[0], expected)
+
+
+def test_custom_plan_executor_is_not_bypassed() -> None:
+    def custom(source: Any, plan: Any, out: Any) -> None:
+        out[...] = source[:]
+
+    store = LoggingStore(store=MemoryStore())
+    view = make_array(store).lazy.with_plan_executor(custom)
+    store.counter.clear()
+    with pytest.raises(TypeError, match="executors"):
+        gather([view])
+    assert store.counter["get"] == 0
+    assert_array_equal(view.result(), DATA)
+
+
+def test_external_view_checks_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
+    view = zarr_indexing.LazyArray.from_zarr(make_array())
+    monkeypatch.delattr(zarr_indexing.LazyArray, "with_plan_executor")
+    with pytest.raises(ImportError, match="Upgrade zarr-indexing"):
+        gather([view])
+
+
+async def test_completed_shards_released_across_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    import weakref
+
+    from zarr.codecs import ShardingCodec
+
+    arrays = [make_array(shards=(20, 16)) for _ in range(12)]
+    refs: list[Any] = []
+    load = ShardingCodec._load_full_shard_maybe
+
+    async def observe(self: ShardingCodec, *args: Any, **kwargs: Any) -> Any:
+        shard = await load(self, *args, **kwargs)
+        refs.append(weakref.ref(shard))
+        # Allow in-flight decodes and the next window, independent of source count.
+        assert sum(ref() is not None for ref in refs) <= 4
+        return shard
+
+    monkeypatch.setattr(ShardingCodec, "_load_full_shard_maybe", observe)
+    with zarr.config.set({"async.concurrency": 2}):
+        results = await gather_async([a.lazy[:] for a in arrays])
+    assert len(refs) == len(arrays)
+    for result in results:
+        assert_array_equal(result, DATA)
+
+
+async def test_busy_fused_worker_does_not_block_other_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    with zarr.config.set({"codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline"}):
+        fused = make_array(compressors=None)
+    other = make_array(compressors=None)
+    ready = asyncio.Event()
+    calls = 0
+    get = MemoryStore.get
+
+    async def hold(self: MemoryStore, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        if self is fused.store:
+            await asyncio.wait_for(ready.wait(), timeout=3)
+        else:
+            calls += 1
+            if calls == other.nchunks:
+                ready.set()
+        return await get(self, *args, **kwargs)
+
+    monkeypatch.setattr(MemoryStore, "get", hold)
+    with zarr.config.set({"async.concurrency": 4, "codec_pipeline.max_workers": 1}):
+        results = await gather_async([fused.lazy[:], other.lazy[:]])
+    for result in results:
+        assert_array_equal(result, DATA)
