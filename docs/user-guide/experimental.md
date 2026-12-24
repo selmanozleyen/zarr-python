@@ -165,6 +165,8 @@ A data loader can use `Intervals` to read runs of nonzeros from two CSR
 arrays and rows of a dense array.
 Each writable destination must match its view's shape. Destinations may
 be disjoint regions of a larger batch. Assignment converts to their dtype.
+For separate memory maps of one file, use disjoint byte ranges. For
+interleaved outputs, slice a single mapping so strides can be checked.
 Pass a sequence even for one view, as in `gather([view])`. Views with a
 custom reader or plan executor must use `view.result()` to respect that choice.
 

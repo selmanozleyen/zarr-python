@@ -18,6 +18,8 @@ from zarr.storage import LoggingStore, MemoryStore
 from zarr.testing.strategies import rectilinear_arrays, sharded_arrays, simple_arrays
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from zarr.types import AnyArray
 
 zarr_indexing = pytest.importorskip("zarr_indexing")
@@ -322,6 +324,24 @@ def test_overlapping_outputs() -> None:
         gather([arr.lazy[:3], arr.lazy[3:6]], out=[out[:3], out[1:4]])
     gather([arr.lazy[:3], arr.lazy[3:6]], out=[out[:6:2], out[1:6:2]])
     assert_array_equal(out[:6], DATA[[0, 3, 1, 4, 2, 5]])
+
+
+def test_independent_memory_maps(tmp_path: Path) -> None:
+    store = LoggingStore(store=MemoryStore())
+    a = make_array(store)
+    path = tmp_path / "batch"
+    batch = np.memmap(path, dtype="i4", mode="w+", shape=(12,))
+    other = np.memmap(path, dtype="i4", mode="r+", offset=8, shape=(10,))
+    views = [a.lazy[0, :4], a.lazy[1, :4]]
+    store.counter.clear()
+    with pytest.raises(ValueError, match="overlaps"):
+        gather(views, out=[batch[:4], np.asarray(other[:4])[::-1]])
+    assert store.counter["get"] == 0
+
+    gather(views, out=[batch[:4], other[2:6]])
+    assert_array_equal(batch[:8], DATA[:2, :4].ravel())
+    gather(views, out=[batch[:8:2], batch[1:8:2]])
+    assert_array_equal(batch[:8].reshape(4, 2), DATA[:2, :4].T)
 
 
 def test_disjoint_rows_skip_pairwise_checks(monkeypatch: pytest.MonkeyPatch) -> None:

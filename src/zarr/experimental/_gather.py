@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from functools import partial
 from itertools import chain, islice
@@ -49,16 +50,36 @@ def _check_disjoint(outs: Sequence[npt.NDArray[Any]]) -> None:
     """Only compare views whose byte ranges intersect, including strided views."""
     if len(outs) < 2:
         return
-    bounds = sorted((*byte_bounds(out), i) for i, out in enumerate(outs) if out.size)
-    for pos, (_, stop, i) in enumerate(bounds):
-        for j in range(pos + 1, len(bounds)):
-            start, _, other = bounds[j]
-            if start >= stop:
-                break
-            if np.shares_memory(outs[i], outs[other]):
-                raise ValueError(
-                    f"destination {max(i, other)} overlaps destination {min(i, other)}"
-                )
+    # Always check virtual addresses. Two independent maps can also alias
+    # the same file offsets despite having unrelated virtual addresses.
+    bounds = [(*byte_bounds(out), i, 0) for i, out in enumerate(outs) if out.size]
+    files: dict[tuple[int, int], list[tuple[int, int, int, int]]] = {}
+    for start, stop, i, _ in bounds:
+        root = outs[i]
+        while isinstance(root.base, np.ndarray):
+            root = root.base
+        if isinstance(root, np.memmap) and root.filename is not None:
+            try:
+                info = os.stat(root.filename)
+            except OSError:
+                continue  # An open mapping can outlive its directory entry.
+            shift = root.offset - root.ctypes.data
+            files.setdefault((info.st_dev, info.st_ino), []).append(
+                (start + shift, stop + shift, i, shift)
+            )
+
+    for spans in (bounds, *files.values()):
+        spans.sort()
+        for pos, (_, stop, i, shift) in enumerate(spans):
+            for j in range(pos + 1, len(spans)):
+                start, _, other, other_shift = spans[j]
+                if start >= stop:
+                    break
+                # NumPy can resolve interleaved strides within one mapping.
+                if shift != other_shift or np.shares_memory(outs[i], outs[other]):
+                    raise ValueError(
+                        f"destination {max(i, other)} overlaps destination {min(i, other)}"
+                    )
 
 
 def gather(
@@ -75,6 +96,7 @@ def gather(
     array of the view's shape, which can be a region of a larger one, such as one
     batch buffer shared by several arrays. Values are converted to its dtype as by
     assignment. Elements must not overlap within or between destinations.
+    Separate mappings of one file must have disjoint byte ranges.
     Without `out`, new arrays are returned. Views with a custom reader or executor must
     be materialized separately with `view.result()`.
 
