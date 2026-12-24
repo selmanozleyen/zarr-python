@@ -218,7 +218,7 @@ def _box_drops(partition: GridPartition) -> tuple[int, ...] | None:
             if j in dims or j == len(shape) or shape[j] != 1:
                 drop.append(i)
                 continue
-        elif axis.stride != 1:
+        elif axis.stride != 1 and not any(isinstance(a, IntervalSet) for a in partition.sets):
             return None
         if axis.input_dimension is not None and axis.input_dimension != j:
             return None
@@ -271,7 +271,14 @@ def _axis_groups(
             lo = int(axis.local_start[row])
             size = int(axis.extent[row])
             pos = int(axis.origin[row])
-            yield int(coord), slice(lo, lo + size), ((slice(0, size), slice(pos, pos + size)),)
+            if axis.stride in (0, 1):
+                yield int(coord), slice(lo, lo + size), ((slice(0, size), slice(pos, pos + size)),)
+                continue
+            # A strided companion axis can still use slice copies for each run.
+            step = axis.stride
+            last = lo + (size - 1) * step
+            crop = slice(min(lo, last), max(lo, last) + 1)
+            yield int(coord), crop, ((slice(None, None, step), slice(pos, pos + size)),)
 
 
 def _axis_product(

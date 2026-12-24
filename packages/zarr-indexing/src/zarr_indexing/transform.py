@@ -1514,6 +1514,9 @@ def _apply_basic_indexing(transform: IndexTransform, selection: Any) -> IndexTra
                 raise RuntimeError(f"unexpected: dimension {d} not handled")
         else:
             if isinstance(m, IntervalArrayMap):
+                if m.intervals.size == 1:
+                    new_output.append(array_map_or_constant(m.intervals.lo, m.offset, m.stride))
+                    continue
                 # Basic indexing can also insert or drop axes before the runs.
                 axis = m.axis
                 lo = transform.domain.inclusive_min[axis]

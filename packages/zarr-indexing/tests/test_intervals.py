@@ -411,6 +411,16 @@ def test_last_chunk_exclusive_bound_can_exceed_intp(chunk_size: int) -> None:
 
 
 @pytest.mark.usefixtures("no_full_list")
+def test_replaced_singleton_broadcasts_through_slices() -> None:
+    t = IndexTransform.from_shape((10,)).oindex[Intervals([0], [5])]
+    m = t.output[0]
+    assert isinstance(m, IntervalArrayMap)
+    updated = replace(t, output=(replace(m, intervals=Intervals([3], [4])),))
+    assert updated[1:4].domain.shape == (3,)
+    assert updated[1:4].output == (ConstantMap(3),)
+
+
+@pytest.mark.usefixtures("no_full_list")
 def test_replace_affine_preserves_intervals() -> None:
     m = IndexTransform.from_shape((10, 2)).oindex[Intervals([5, 1], [9, 3]), :].output[0]
     assert isinstance(m, IntervalArrayMap)
@@ -576,12 +586,24 @@ def test_interval_in_chunk_extending_beyond_intp() -> None:
     np.testing.assert_array_equal(out, [2, 3, 0])
 
 
-@pytest.mark.parametrize("cols", [slice(None, None, 2), [0, 2]])
-def test_first_mixed_projection_expands_only_current_row(cols: Any) -> None:
+@pytest.mark.parametrize("step", [2, -3])
+def test_mixed_stride_streams_interval_rows(step: int) -> None:
+    from zarr_indexing import chunk_resolution
+
+    data = np.arange(16 * 12).reshape(16, 12)
+    runs = Intervals([0, 4, 6, 10], [2, 6, 8, 12])
+    view = LazyArray.from_numpy(data).with_parts((5, 6)).oindex[::step, runs]
+    out = np.empty(view.shape, dtype=data.dtype)
+    with patch.object(chunk_resolution, "concat_ranges", side_effect=AssertionError):
+        list(iter_filled([(view, out)]))
+    np.testing.assert_array_equal(out, data[::step, runs.indices()])
+
+
+def test_first_mixed_projection_expands_only_current_row() -> None:
     from zarr_indexing import chunk_resolution
 
     starts = np.arange(0, 128, 4)
-    t = IndexTransform.from_shape((128, 4)).oindex[Intervals(starts, starts + 2), cols]
+    t = IndexTransform.from_shape((128, 4)).oindex[Intervals(starts, starts + 2), [0, 2]]
     part = plan_chunks(t, dimension_grids_from_chunks((8, 2), (128, 4))).partition()
     with patch.object(
         chunk_resolution, "concat_ranges", wraps=chunk_resolution.concat_ranges
