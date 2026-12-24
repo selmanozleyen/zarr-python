@@ -230,3 +230,25 @@ async def test_sparse_shard_shares_present_chunks(
     monkeypatch.setattr(ZstdCodec, "_decode_sync", observe)
     with zarr.config.set({"async.concurrency": 2}):
         assert_array_equal(await a.async_array.getitem(slice(None)), data)
+
+
+async def test_large_raw_shard_yields_between_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = np.arange(1, 513, dtype="i4")
+    a = zarr.create_array({}, data=data, chunks=(1,), shards=data.shape, compressors=None)
+    loop = asyncio.get_running_loop()
+    seen = []
+    count = 0
+    decode = BytesCodec._decode_sync
+
+    def observe(self: BytesCodec, chunk: Any, spec: Any) -> Any:
+        nonlocal count
+        if len(chunk) == data.itemsize:
+            count += 1
+            if count == 1:
+                loop.call_soon(lambda: seen.append(count))
+        return decode(self, chunk, spec)
+
+    monkeypatch.setattr(BytesCodec, "_decode_sync", observe)
+    assert_array_equal(await a.async_array.getitem(slice(None)), data)
+    assert seen
+    assert seen[0] < data.size

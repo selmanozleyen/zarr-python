@@ -5,6 +5,7 @@ from collections import deque
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from itertools import batched
 from threading import Event
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple
 
@@ -1092,7 +1093,11 @@ class ShardingCodec(
             and spec.prototype == default_buffer_prototype() == numpy_buffer_prototype()
         ):
             if self._is_raw_shard:
-                self._scatter_inner(shard, spec, pieces, out)
+                # Give cancellation and other reads a turn on large raw shards.
+                for i, batch in enumerate(batched(pieces, 128)):
+                    if i:
+                        await asyncio.sleep(0)
+                    self._scatter_inner(shard, spec, batch, out)
                 return
             # Each batch writes a disjoint part of a private shard buffer.
             limit = zarr_config.get("async.concurrency")
