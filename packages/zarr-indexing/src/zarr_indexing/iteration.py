@@ -59,6 +59,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import product
+from math import prod
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -66,11 +67,13 @@ import numpy as np
 from zarr_indexing.chunk_resolution import (
     GridPartition,
     IndexedSet,
+    IntervalSet,
     StridedSet,
     _data_size,
     plan_chunks,
 )
 from zarr_indexing.domain import IndexDomain
+from zarr_indexing.intervals import concat_ranges
 from zarr_indexing.lazy_array import LazyArray, _partition_out_selection
 from zarr_indexing.reader import (
     _decompose_basic,
@@ -108,7 +111,34 @@ type Selection = LazyArray | Mapping[str, LazyArray] | SelectionPlan
 """A declared selection: one view, a mapping of names to views, or a plan of either."""
 
 
-type _AxisRuns = tuple[tuple[slice, slice], ...]
+@dataclass(frozen=True, slots=True)
+class _IntervalRow:
+    """Resolve one chunk's intervals only when copying into the result."""
+
+    axis: IntervalSet
+    row: int
+    start: int
+    allow_indices: bool
+
+    def __iter__(
+        self,
+    ) -> Iterator[tuple[slice, slice] | tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]]:
+        span = self.axis.run(self.row)
+        starts = self.axis.local_start[span]
+        lengths = self.axis.extent[span]
+        origins = self.axis.origin[span]
+        # Bound total index storage. One longer fragment should not force
+        # thousands of short fragments through individual slice assignments.
+        if self.allow_indices and lengths.size >= 256 and lengths.sum() <= 32 * lengths.size:
+            local = starts - self.start
+            yield concat_ranges(local, local + lengths), concat_ranges(origins, origins + lengths)
+            return
+        for start, n, pos in zip(starts.tolist(), lengths.tolist(), origins.tolist(), strict=True):
+            offset = start - self.start
+            yield slice(offset, offset + n), slice(pos, pos + n)
+
+
+type _AxisRuns = _IntervalRow | tuple[tuple[slice, slice], ...]
 type _AxisGroup = tuple[int, slice, _AxisRuns]
 
 
@@ -148,9 +178,21 @@ class ChunkRead:
 def iter_chunk_reads(partition: GridPartition) -> Iterator[ChunkRead]:
     """Project a storage partition into chunk-local crops and result placements.
 
-    Each read supplies a crop and a placement in a zero-origin output.
-    No source is read. A backend can fetch only the crop, then call
-    `read.place(cropped_block, out)` to populate the result.
+    Yield once per touched chunk. Unit-stride slices and intervals in axis
+    order normally use slices. Highly fragmented short runs and general
+    selections use a residual transform over the crop. No source is read.
+
+    Examples
+    --------
+    >>> from zarr_indexing import IndexTransform, Intervals, dimension_grids_from_chunks
+    >>> transform = IndexTransform.from_shape((8,)).oindex[Intervals([5, 1], [7, 3])]
+    >>> grids = dimension_grids_from_chunks((8,), (8,))
+    >>> partition = plan_chunks(transform, grids).partition()
+    >>> out = np.empty(4, dtype=int)
+    >>> for read in iter_chunk_reads(partition):
+    ...     read.place(np.arange(8)[read.crop], out)
+    >>> out.tolist()
+    [5, 6, 1, 2]
     """
     yield from _iter_chunk_reads(partition, unit_step=True)
 
@@ -165,9 +207,12 @@ def _box_drops(partition: GridPartition) -> tuple[int, ...] | None:
     # or disappear under integer indexing. Match from left to right.
     dims = tuple(axis.input_dimension for axis in partition.sets)
     drop: list[int] = []
+    runs: list[IntervalSet] = []
     for i, axis in enumerate(partition.sets):
         j = i - len(drop)
-        if not isinstance(axis, StridedSet):
+        if isinstance(axis, IntervalSet):
+            runs.append(axis)
+        elif not isinstance(axis, StridedSet):
             return None
         elif axis.input_dimension is None:
             if j in dims or j == len(shape) or shape[j] != 1:
@@ -180,6 +225,17 @@ def _box_drops(partition: GridPartition) -> tuple[int, ...] | None:
     if len(dims) - len(drop) != len(shape):
         return None
 
+    # One interval axis can use temporary indices alongside basic slices.
+    # For fragmented outer products, keep the general projection path.
+    if len(runs) > 1:
+        rectangles = prod(a.extent.size for a in runs)
+        # Compare average copy size so one long run cannot force a loop over
+        # thousands of tiny rectangles. The products use Python integers.
+        if (
+            rectangles >= 256 * prod(a.chunk.size for a in runs)
+            and prod(int(a.extent.sum()) for a in runs) <= 32 * rectangles
+        ):
+            return None
     return tuple(drop)
 
 
@@ -198,23 +254,37 @@ def _iter_chunk_reads(partition: GridPartition, *, unit_step: bool) -> Iterator[
         yield ChunkRead(projection.chunk_coords, crop, residual, selection)
 
 
-def _axis_groups(axis: StridedSet | IndexedSet) -> Iterator[_AxisGroup]:
+def _axis_groups(
+    axis: StridedSet | IndexedSet | IntervalSet, allow_indices: bool
+) -> Iterator[_AxisGroup]:
     if isinstance(axis, IndexedSet):
         raise TypeError("indexed axes require general projections")
-    for row, coord in enumerate(axis.chunk):
-        lo = int(axis.local_start[row])
-        size = int(axis.extent[row])
-        pos = int(axis.origin[row])
-        yield int(coord), slice(lo, lo + size), ((slice(0, size), slice(pos, pos + size)),)
+    if isinstance(axis, IntervalSet):
+        rows = axis.pointer[:-1]
+        starts = np.minimum.reduceat(axis.local_start, rows)
+        stops = np.maximum.reduceat(axis.local_start + axis.extent, rows)
+        for row, coord in enumerate(axis.chunk):
+            lo = int(starts[row])
+            yield int(coord), slice(lo, int(stops[row])), _IntervalRow(axis, row, lo, allow_indices)
+    else:
+        for row, coord in enumerate(axis.chunk):
+            lo = int(axis.local_start[row])
+            size = int(axis.extent[row])
+            pos = int(axis.origin[row])
+            yield int(coord), slice(lo, lo + size), ((slice(0, size), slice(pos, pos + size)),)
 
 
-def _axis_product(axes: Sequence[StridedSet | IndexedSet]) -> Iterator[tuple[_AxisGroup, ...]]:
+def _axis_product(
+    axes: Sequence[StridedSet | IndexedSet | IntervalSet | tuple[_AxisGroup, ...]],
+    allow_indices: bool,
+) -> Iterator[tuple[_AxisGroup, ...]]:
     """Stream long axes without caching their entire Cartesian product inputs."""
-    for group in _axis_groups(axes[0]):
+    axis = axes[0]
+    for group in axis if isinstance(axis, tuple) else _axis_groups(axis, allow_indices):
         if len(axes) == 1:
             yield (group,)
         else:
-            for rest in _axis_product(axes[1:]):
+            for rest in _axis_product(axes[1:], allow_indices):
                 yield (group, *rest)
 
 
@@ -222,16 +292,22 @@ def _boxes(partition: GridPartition, drop: tuple[int, ...]) -> Iterator[ChunkRea
     axes = partition.sets
     # A single axis can stream directly.
     if len(axes) == 1:
-        for coord, crop, runs in _axis_groups(axes[0]):
+        for coord, crop, runs in _axis_groups(axes[0], True):
             yield ChunkRead((coord,), (crop,), (runs,))
         return
 
+    # Multiple index arrays would pair coordinates instead of taking their product.
+    allow_indices = sum(isinstance(axis, IntervalSet) for axis in axes) == 1
+
     # Reuse the same rows for small axes rather than rebuilding the inner
-    # axis for every outer coordinate.
+    # axis (including interval reductions) for every outer coordinate.
     rows = (
-        product(*(_axis_groups(axis) for axis in axes))
+        product(*(_axis_groups(axis, allow_indices) for axis in axes))
         if max(partition.row_shape, default=0) <= 128
-        else _axis_product(axes)
+        else _axis_product(
+            [tuple(_axis_groups(a, allow_indices)) if len(a) <= 128 else a for a in axes],
+            allow_indices,
+        )
     )
     for combination in rows:
         coords, crop, runs = zip(*combination, strict=True)

@@ -107,7 +107,7 @@ def test_sparse_missing_chunk_broadcasts_fill(
     arr = zarr.create_array(
         {}, shape=(8192,), chunks=(4096,), shards=shards, dtype="i8", fill_value=-3
     )
-    view = arr.lazy.oindex[np.array([0, 4095])]
+    view = arr.lazy.oindex[zarr_indexing.Intervals([0, 4095], [1, 4096])]
     out = np.zeros(4, dtype="f8")
     full = np.full
 
@@ -122,7 +122,7 @@ def test_sparse_missing_chunk_broadcasts_fill(
 
 def test_integer_axis_with_repeated_runs() -> None:
     a = make_array(shards=(8, 8))
-    runs = np.array([7, 8, 9, 10, 0, 1, 2, 7, 8, 9, 10])
+    runs = zarr_indexing.Intervals([7, 0, 7], [11, 3, 11])
     row, col = gather([a.lazy.oindex[2, runs], a.lazy.oindex[runs, 1]])
     idx = np.r_[7:11, 0:3, 7:11]
     assert_array_equal(row, DATA[2, idx])
@@ -192,9 +192,9 @@ async def test_async_views() -> None:
     assert_array_equal(y, DATA[1:4, :4])
 
 
-async def test_async_indexed_view() -> None:
+async def test_async_interval_view() -> None:
     a = make_array(shards=(8, 8)).async_array
-    runs = np.array([8, 9, 1, 2, 3, 8, 9])
+    runs = zarr_indexing.Intervals([8, 1, 8], [10, 4, 10])
     view = a.lazy.oindex[runs, :][:, ::-2]
     expected = DATA[np.r_[8:10, 1:4, 8:10], ::-2]
     assert_array_equal(await view.result(), expected)
@@ -204,7 +204,7 @@ async def test_async_indexed_view() -> None:
     assert_array_equal(out, expected)
 
 
-def test_out_fills_regions_of_one_batch_buffer() -> None:
+def test_out_fills_regions_of_one_batch_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
     # A CSR batch with empty rows, repeated rows and out-of-order runs.
     rng = np.random.default_rng(42)
     nnz_per_row = rng.integers(0, 5, size=40)
@@ -223,12 +223,16 @@ def test_out_fills_regions_of_one_batch_buffer() -> None:
     batch = np.full(nnz + 5, -1, dtype="float32")
     dense = np.full((len(rows) + 2, 6), -1, dtype="int32")
     batch_indices = np.full(nnz + 5, -1, dtype="int32")
-    runs = np.concatenate([np.arange(i, j) for i, j in zip(lo, hi, strict=True)])
+    Intervals = zarr_indexing.Intervals
+    runs = Intervals(lo, hi)
+    # Even multiple runs in a shared chunk should be copied as slices.
+    monkeypatch.setattr(Intervals, "indices", None)
+    monkeypatch.setattr(zarr_indexing.GridPartition, "__iter__", None)
     result = gather(
         [
             data.lazy.oindex[runs],
             indices.lazy.oindex[runs],
-            x.lazy.oindex[rows, :],
+            x.lazy.oindex[Intervals(rows, rows + 1), :],
         ],
         out=[batch[2 : 2 + nnz], batch_indices[2 : 2 + nnz], dense[1 : 1 + len(rows)]],
     )
@@ -279,7 +283,7 @@ def test_out_is_checked_before_reading(bad: Any, error: type[Exception], match: 
 
 def test_runs_on_both_axes() -> None:
     a = make_array(shards=(8, 8), compressors=None)
-    runs = np.array([8, 9, 10, 0, 1, 2, 7, 8, 9])
+    runs = zarr_indexing.Intervals([8, 0, 7], [11, 3, 10])
     indices = np.r_[8:11, 0:3, 7:10]
     (actual,) = gather([a.lazy.oindex[runs, runs]])
     assert_array_equal(actual, DATA[np.ix_(indices, indices)])
@@ -434,7 +438,7 @@ def test_sparse_shard_skips_inner_gaps(monkeypatch: pytest.MonkeyPatch, pipeline
         assert_array_equal(last, DATA[14:16, 10:12])
         assert_array_equal(repeated, DATA[:3, :2])
 
-        runs = np.array([12, 1, 2, 12])
+        runs = zarr_indexing.Intervals([12, 1, 12], [13, 3, 13])
         (result,) = gather([arr.lazy.oindex[runs, runs]])
         assert loaded[-1] == {(0, 0), (0, 3), (3, 0), (3, 3)}
         idx = [12, 1, 2, 12]
@@ -456,7 +460,7 @@ def test_compressed_runs_with_missing_chunks(shards: tuple[int, ...] | None) -> 
     )
     arr[:2] = [1, 2]
     arr[6:8] = [3, 4]
-    runs = np.array([6, 7, 1, 2, 3, 4, 5, 6, 7, 12, 13])
+    runs = zarr_indexing.Intervals([6, 1, 6, 12], [8, 6, 8, 14])
     out = np.empty(22, dtype="f8")[::2]
     gather([arr.lazy.oindex[runs]], out=[out])
     assert_array_equal(out, [3, 4, 2, 7, 7, 7, 7, 3, 4, 7, 7])
@@ -584,7 +588,7 @@ async def test_nested_shards_decode_each_requested_leaf_once(
             return decode(*args, **kwargs)
 
         monkeypatch.setattr(ZstdCodec, "_decode_sync", observe)
-        runs = np.array([3, 0, 3])
+        runs = zarr_indexing.Intervals([3, 0, 3], [4, 1, 4])
         target = np.full((2, 6), -1)
         await gather_async(
             [a.lazy[0, :1], a.async_array.lazy[1].oindex[runs], a.lazy[-1, -1:]],
@@ -815,7 +819,7 @@ async def test_worker_count_limited_by_work(monkeypatch: pytest.MonkeyPatch) -> 
 @pytest.mark.parametrize("shards", [None, (8, 8)])
 def test_logical_parts_can_differ_from_storage(shards: tuple[int, ...] | None) -> None:
     a = make_array(shards=shards)
-    runs = np.array([8, 9, 10, 1, 2, 3, 4, 5, 8, 9, 10])
+    runs = zarr_indexing.Intervals([8, 1, 8], [11, 6, 11])
     view = a.lazy.oindex[runs, 2:9]
     expected = DATA[np.r_[8:11, 1:6, 8:11], 2:9]
     for v in (view.with_parts((3, 5)), view.unpartitioned()):
