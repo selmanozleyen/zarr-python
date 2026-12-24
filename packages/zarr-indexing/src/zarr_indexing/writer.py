@@ -10,7 +10,7 @@ from zarr_indexing.chunk_resolution import plan_chunks
 from zarr_indexing.output_map import ArrayMap, ConstantMap, DimensionMap
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from zarr_indexing.chunk_resolution import ChunkProjection
     from zarr_indexing.grid import DimensionGridLike
@@ -21,7 +21,9 @@ def write_into(
     source: Any,
     transform: IndexTransform,
     values: Any,
-    write_grid: Sequence[DimensionGridLike] | None = None,
+    write_grid: Sequence[DimensionGridLike]
+    | Callable[[], Sequence[DimensionGridLike] | None]
+    | None = None,
 ) -> None:
     """Write broadcast values to precisely the cells addressed by ``transform``.
 
@@ -105,6 +107,9 @@ def write_into(
     if isinstance(source, np.ndarray):
         _scatter_numpy(source, transform, broadcast)
         return
+    # Grid discovery can allocate one entry per chunk. Only scatter needs it.
+    if callable(write_grid):
+        write_grid = write_grid()
     if write_grid is not None and hasattr(source, "__getitem__"):
         try:
             # Materialized before any write: an unfactorable transform is

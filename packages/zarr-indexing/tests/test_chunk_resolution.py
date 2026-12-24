@@ -102,6 +102,23 @@ def test_correlated_plan_with_signed_chunk_ids(
     assert sorted(seen) == sorted(_points(transform.domain))
 
 
+def test_custom_grid_extent_need_not_be_an_upper_bound() -> None:
+    from types import SimpleNamespace
+
+    grid = SimpleNamespace(
+        extent=4,
+        index_to_chunk=lambda i: (i - 10) // 2,
+        indices_to_chunks=lambda i: (i - 10) // 2,
+        chunk_offset=lambda c: 10 + 2 * c,
+        chunk_size=lambda c: 2,
+    )
+    transform = IndexTransform.from_shape((4,)).translate((10,))
+    assert [p.chunk_domain for p in plan_chunks(transform, (grid,))] == [
+        IndexDomain((10,), (12,)),
+        IndexDomain((12,), (14,)),
+    ]
+
+
 def test_basic_plan_is_reiterable_and_projects_both_spaces() -> None:
     """A plan can be revisited without losing either side of each projection."""
     transform = IndexTransform.from_shape((6,))[1:6]

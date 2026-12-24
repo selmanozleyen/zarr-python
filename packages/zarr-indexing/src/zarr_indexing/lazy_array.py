@@ -173,7 +173,12 @@ from zarr_indexing.chunk_resolution import (
 )
 from zarr_indexing.domain import IndexDomain
 from zarr_indexing.errors import BoundsCheckError
-from zarr_indexing.grid import DimensionGrid, FixedDimension, dimension_grids_from_chunks
+from zarr_indexing.grid import (
+    DimensionGrid,
+    DimensionGridLike,
+    FixedDimension,
+    dimension_grids_from_chunks,
+)
 from zarr_indexing.output_map import ArrayMap, ConstantMap, DimensionMap
 from zarr_indexing.reader import (
     ReadContext,
@@ -192,7 +197,7 @@ if TYPE_CHECKING:
 
     SelectFn = Callable[[Any, SelectionMode], "LazyArray"]
 
-__all__ = ["LazyArray", "Partition"]
+__all__ = ["LazyArray", "PartGrid", "Partition"]
 
 
 def _invoke_reader(
@@ -222,6 +227,15 @@ class ArrayLike(Protocol):
     # Positional-only, because sources name this parameter differently: Zarr's
     # arrays call it `selection`.
     def __getitem__(self, key: Any, /) -> Any: ...
+
+
+class PartGrid(DimensionGridLike, Protocol):
+    """A bounded grid for slicing a source into parts, including its clipped edge."""
+
+    @property
+    def extent(self) -> int: ...
+
+    def data_size(self, chunk_ix: int) -> int: ...
 
 
 class ZarrArrayLike(ArrayLike, Protocol):
@@ -274,7 +288,7 @@ def _discover_parts(array: Any, shape: tuple[int, ...]) -> tuple[DimensionGrid, 
         return None
 
 
-def _discover_write_grid(array: Any, shape: tuple[int, ...]) -> tuple[DimensionGrid, ...] | None:
+def _discover_write_grid(array: Any, shape: tuple[int, ...]) -> tuple[PartGrid, ...] | None:
     """Resolve the grid `array` commits writes in, or None for one whole cell.
 
     The write grid can be coarser than the read grid: a sharded zarr array
@@ -282,6 +296,10 @@ def _discover_write_grid(array: Any, shape: tuple[int, ...]) -> tuple[DimensionG
     consulted before `chunks`. As with read discovery, anything unusable
     means "no advertised grid" rather than an error.
     """
+    # Keep physical storage independent of logical repartitioning by the user.
+    grids = _read_source_attribute(array, "_write_chunk_grids")
+    if grids is not None:
+        return grids
     declared = _read_source_attribute(array, "write_chunk_sizes")
     if declared is None:
         declared = _read_source_attribute(array, "chunks")
@@ -657,7 +675,7 @@ class LazyArray:
         shape = tuple(int(s) for s in array.shape)
         self._array = array
         self._transform = IndexTransform.from_shape(shape)
-        self._parts = _discover_parts(array, shape)
+        self._parts: tuple[PartGrid, ...] | None = _discover_parts(array, shape)
         self._reader = basic_reader
         self._part_owner = _PartOwner()
 
@@ -671,22 +689,36 @@ class LazyArray:
         return cls(array).with_reader(numpy_reader)
 
     @classmethod
-    def from_zarr(cls, array: ZarrArrayLike) -> LazyArray:
+    def from_zarr(
+        cls, array: ZarrArrayLike, *, grids: tuple[PartGrid, ...] | None = None
+    ) -> LazyArray:
         """Wrap a Zarr array and name its dimensions as the array does.
 
         The names are `array.metadata.dimension_names`, which Zarr v3 metadata may
         store. Zarr v2 metadata stores none, so a v2 array's view is unnamed until
         `with_dim_names` names it. `array` must have the `metadata` attribute that
         Zarr-Python 3 arrays have. This package does not import Zarr.
+
+        Pass one compact grid per axis as `grids` to skip partition discovery.
+        Each grid must cover the corresponding axis of the source and
+        report the valid length of edge chunks through `data_size`.
         """
-        return cls(array).with_dim_names(getattr(array.metadata, "dimension_names", None))
+        names = getattr(array.metadata, "dimension_names", None)
+        if grids is None:
+            return cls(array).with_dim_names(names)
+        transform = IndexTransform.from_shape(array.shape)
+        if tuple(g.extent for g in grids) != tuple(array.shape):
+            raise ValueError("grid extents must match the array shape")
+        if any(not callable(getattr(g, "data_size", None)) for g in grids):
+            raise TypeError("each grid must provide data_size for edge chunks")
+        return cls._derive(array, transform, grids, basic_reader).with_dim_names(names)
 
     @classmethod
     def _derive(
         cls,
         array: ArrayLike,
         transform: IndexTransform,
-        parts: tuple[DimensionGrid, ...] | None,
+        parts: tuple[PartGrid, ...] | None,
         reader: Reader,
     ) -> LazyArray:
         """Build a wrapper sharing `array` but carrying a new transform or partitioning."""
@@ -1277,7 +1309,7 @@ class LazyArray:
             self._array,
             self._transform,
             values,
-            write_grid=_discover_write_grid(self._array, self._base_shape),
+            write_grid=lambda: _discover_write_grid(self._array, self._base_shape),
         )
 
     def result(self, *, parts: Sequence[Partition] | None = None) -> Any:
