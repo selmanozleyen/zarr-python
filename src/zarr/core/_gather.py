@@ -96,6 +96,8 @@ def _chunk_jobs(
     source: AsyncArray[Any],
     reads: Sequence[_Read],
     limit: int,
+    *,
+    single_source: bool,
 ) -> Iterator[_Job | Iterator[_Job]]:
     from zarr_indexing import ChunkPlan, IndexTransform, dimension_grids_from_chunks, plan_chunks
     from zarr_indexing.iteration import iter_chunk_reads
@@ -189,9 +191,11 @@ def _chunk_jobs(
             plan = plan_chunks(request.transform, grids)
         pieces = iter_chunk_reads(plan.partition())
         if sharding is None and len(reads) == 1:
-            # Group projection work to avoid switching between point planning
-            # and job setup for every GET. Start I/O after one worker pool's worth.
-            initial = tuple(islice(pieces, limit))
+            # Batch point projections, but let multiple sources share the
+            # initial window instead of priming a full pool for each one.
+            initial: Iterable[ChunkRead] = islice(pieces, limit)
+            if single_source:
+                initial = tuple(initial)
             for piece in chain(initial, chain.from_iterable(batched(pieces, 128))):
                 yield jobs(piece.chunk_coords, {(): [(piece, out)]})
             return

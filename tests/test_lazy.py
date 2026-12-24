@@ -347,15 +347,19 @@ def test_nested_shard_skips_unselected_leaves(pipeline: str) -> None:
         assert_array_equal(a.lazy.oindex[runs].result(), [8, 3])
 
 
-async def test_single_view_starts_io_before_planning_all_chunks(
+@pytest.mark.parametrize("sources", [1, 2, 4])
+async def test_starts_io_after_one_pool_of_projections(
     monkeypatch: pytest.MonkeyPatch,
+    sources: int,
 ) -> None:
     from zarr_indexing import iteration
 
     data = np.arange(32)
-    a = zarr.create_array({}, data=data, chunks=(1,), compressors=None)
+    arrays = [
+        zarr.create_array({}, data=data, chunks=(1,), compressors=None) for _ in range(sources)
+    ]
     project = iteration.iter_chunk_reads
-    get = a.store.get
+    get = MemoryStore.get
     planned = 0
     starts = []
 
@@ -370,11 +374,17 @@ async def test_single_view_starts_io_before_planning_all_chunks(
         return await get(*args, **kwargs)
 
     monkeypatch.setattr(iteration, "iter_chunk_reads", observe)
-    monkeypatch.setattr(a.store, "get", read)
-    with zarr.config.set({"async.concurrency": 2}):
-        assert_array_equal(await a.async_array.lazy.result(), data)
-    assert starts[0] <= 2
-    assert planned == len(data)
+    monkeypatch.setattr(MemoryStore, "get", read)
+    with zarr.config.set({"async.concurrency": 3}):
+        if sources == 1:
+            assert_array_equal(await arrays[0].async_array.lazy.result(), data)
+        else:
+            from zarr.experimental import gather_async
+
+            results = await gather_async([a.lazy[:] for a in arrays])
+            assert_array_equal(results, [data] * sources)
+    assert starts[0] <= 3
+    assert planned == len(data) * sources
 
 
 async def test_shared_shard_failure_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
