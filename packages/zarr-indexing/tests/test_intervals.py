@@ -651,3 +651,15 @@ def test_one_longer_run_keeps_short_fragments_vectorized() -> None:
         read.place(data[read.crop], out)
         assert expand.call_count == 2
     np.testing.assert_array_equal(out, np.r_[starts, starts[-1] + 1 : stops[-1]])
+
+
+def test_intervals_with_broadcast_axis() -> None:
+    from zarr_indexing import IndexDomain, iter_values
+
+    data = np.arange(20).reshape(4, 5)
+    transform = IndexTransform(
+        IndexDomain.from_shape((3, 5)), (DimensionMap(0, 0, 0), DimensionMap(1))
+    ).oindex[:, Intervals([0, 3], [2, 5])]
+    view = LazyArray.from_numpy(data).with_parts(data.shape)[transform]
+    (actual,) = iter_values([view])
+    np.testing.assert_array_equal(actual, np.tile([0, 1, 3, 4], (3, 1)))

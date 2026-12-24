@@ -960,3 +960,17 @@ async def test_one_worker_decodes_one_shard_batch(
         (result,) = await gather_async([a.lazy[:]])
     assert_array_equal(result, data)
     assert submissions == 1
+
+
+@pytest.mark.parametrize("chunks", [(4, 5), (2, 3)])
+def test_intervals_with_broadcast_axis(chunks: tuple[int, int]) -> None:
+    from zarr_indexing import DimensionMap, IndexDomain, IndexTransform, Intervals
+
+    a = zarr.create_array({}, data=np.arange(20).reshape(4, 5), chunks=chunks)
+    transform = IndexTransform(
+        IndexDomain.from_shape((3, 5)), (DimensionMap(0, 0, 0), DimensionMap(1))
+    ).oindex[:, Intervals([0, 3], [2, 5])]
+    view = a.lazy[transform]
+    expected = np.tile([0, 1, 3, 4], (3, 1))
+    assert_array_equal(view.result(), expected)
+    assert_array_equal(gather([view])[0], expected)

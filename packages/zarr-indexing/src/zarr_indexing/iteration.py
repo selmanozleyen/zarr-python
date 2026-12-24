@@ -218,6 +218,9 @@ def _box_drops(partition: GridPartition) -> tuple[int, ...] | None:
             if j in dims or j == len(shape) or shape[j] != 1:
                 drop.append(i)
                 continue
+        elif axis.stride == 0:
+            # A broadcast dimension repeats one value across the output.
+            return None
         elif axis.stride != 1 and not any(isinstance(a, IntervalSet) for a in partition.sets):
             return None
         if axis.input_dimension is not None and axis.input_dimension != j:
