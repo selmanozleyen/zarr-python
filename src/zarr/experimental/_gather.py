@@ -1,78 +1,69 @@
-"""Execute one lazy Zarr selection on the current event loop."""
+"""Execute a lazy Zarr selection on the current event loop."""
 
 from __future__ import annotations
 
-from dataclasses import replace
 from functools import partial
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
-
-from zarr.core.array import _get_chunk_spec
-from zarr.core.buffer import default_buffer_prototype
-from zarr.core.chunk_utils import fill_value_or_default
-from zarr.core.codec_pipeline import (
-    FusedCodecPipeline,
-    _read_via_pipeline,
-    _resolve_max_workers,
-    _single_reader,
-)
+from zarr.codecs.sharding import _in_chunk_worker
+from zarr.core._gather import _chunk_jobs, _interleave
+from zarr.core.codec_pipeline import FusedCodecPipeline, _resolve_max_workers
 from zarr.core.common import concurrent_foreach
 from zarr.core.config import config as zarr_config
-from zarr.errors import ChunkNotFoundError
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
     import numpy.typing as npt
     from zarr_indexing import ChunkPlan, LazyArray
-    from zarr_indexing.iteration import ChunkRead
 
+    from zarr.core._gather import _Job
     from zarr.core.array import AsyncArray
 
 
 async def _execute(
     source: AsyncArray[Any], request: LazyArray | ChunkPlan, out: npt.NDArray[Any]
 ) -> None:
-    """Stream storage chunk projections through the configured codec pipeline."""
-    from zarr_indexing import ChunkPlan, dimension_grids_from_chunks, plan_chunks
-    from zarr_indexing.iteration import iter_chunk_reads
-
     if not out.size:
         return
-    grid = source._chunk_grid
-    chunks = grid.chunk_shape if grid.is_regular else grid.chunk_sizes
-    grids = dimension_grids_from_chunks(chunks, source.shape)
-    if isinstance(request, ChunkPlan) and request.dimension_grids == grids:
-        plan = request
-    else:
-        plan = plan_chunks(request.transform, grids)
-
-    metadata = source.metadata
-    config = source.config
-    if metadata.zarr_format == 2:
-        config = replace(config, order=metadata.order)
-    prototype = default_buffer_prototype()
-    pipeline = source.codec_pipeline
-    read = _single_reader(pipeline) or partial(_read_via_pipeline, pipeline)
-
-    async def read_piece(piece: ChunkRead) -> None:
-        key = metadata.encode_chunk_key(piece.chunk_coords)
-        spec = _get_chunk_spec(metadata, grid, piece.chunk_coords, config, prototype)
-        block = await read(source.store_path / key, piece.crop, spec)
-        if block is None:
-            if not config.read_missing_chunks:
-                raise ChunkNotFoundError(f"Chunk {key} not found in store '{source.store_path}'")
-            shape = tuple(s.stop - s.start for s in piece.crop)
-            fill = np.full((), fill_value_or_default(spec), dtype=spec.dtype.to_native_dtype())
-            values = np.broadcast_to(fill, shape)
-        else:
-            values = block.as_numpy_array()
-        piece.place(values, out)
-
     limit = zarr_config.get("async.concurrency") or 1000
-    if type(pipeline) is FusedCodecPipeline:
+    if type(source.codec_pipeline) is FusedCodecPipeline:
         limit = min(limit, _resolve_max_workers())
-    pieces = iter_chunk_reads(plan.partition())
-    initial = list(islice(pieces, limit))
+    pending = _schedule(_chunk_jobs(source.codec_pipeline, source, [(request, out)], limit))
+    # Avoid creating hundreds of idle tasks for a one-chunk selection.
+    initial = list(islice(pending, limit))
     if initial:
-        await concurrent_foreach(((p,) for p in chain(initial, pieces)), read_piece, len(initial))
+        workers = len(initial)
+        jobs = chain(initial, pending)
+        del initial  # Release the first shard readers as soon as the pool consumes them.
+        token = _in_chunk_worker.set(True)
+        try:
+            await concurrent_foreach(((job,) for job in jobs), _run, workers)
+        finally:
+            _in_chunk_worker.reset(token)
+
+
+def _schedule(groups: Iterable[_Job | Iterator[_Job]]) -> Iterator[_Job]:
+    """Start independent fetches first, then help finish the remaining shards."""
+    active: dict[Iterator[_Job], None] = {}
+
+    async def drain(first: _Job, group: Iterator[_Job]) -> None:
+        await first()
+        for job in group:
+            await job()
+        del active[group]
+
+    for group in groups:
+        if callable(group):
+            yield group
+            continue
+        active[group] = None
+        yield partial(drain, next(group), group)
+    # _interleave snapshots the active groups. All workers advance these
+    # iterators synchronously on the same loop, so each job runs once.
+    yield from _interleave(active)
+
+
+async def _run(job: _Job) -> None:
+    await job()
