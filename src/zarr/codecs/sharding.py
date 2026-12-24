@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple
@@ -86,6 +87,10 @@ if TYPE_CHECKING:
 
     from zarr.core.common import JSON
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar, ZDType
+
+# Inner pipelines can recurse into more shards. A scheduled chunk already
+# occupies a worker, so its children must not start another worker pool.
+_in_chunk_worker = ContextVar("_in_chunk_worker", default=False)
 
 MAX_UINT_64 = 2**64 - 1
 ShardMapping = Mapping[tuple[int, ...], Buffer | None]
@@ -540,22 +545,9 @@ class ShardingCodec(
         _, configuration_parsed = parse_named_configuration(data, "sharding_indexed")
         return cls(**configuration_parsed)  # type: ignore[arg-type]
 
-    def _uses_batch_methods(self) -> bool:
-        return any(
-            type(c).decode is not BaseCodec.decode or type(c).encode is not BaseCodec.encode
-            for c in self.codecs
-        )
-
     @property
     def codec_pipeline(self) -> CodecPipeline:
-        from zarr.core.codec_pipeline import BatchedCodecPipeline, FusedCodecPipeline
-
-        pipeline = get_pipeline_class()
-        # Fused transforms call single-chunk methods directly. Honor codecs
-        # that implement their encoding or decoding in the batch methods.
-        if pipeline is FusedCodecPipeline and self._uses_batch_methods():
-            pipeline = BatchedCodecPipeline
-        return pipeline.from_codecs(self.codecs)
+        return get_pipeline_class().from_codecs(self.codecs)
 
     def _get_inner_pipeline(self, shard_spec: ArraySpec) -> CodecPipeline:
         """The nested pipeline for inner-chunk IO, evolved against the inner
@@ -1082,22 +1074,28 @@ class ShardingCodec(
             out.fill(shard_spec.fill_value)
             return out
 
-        # decoding chunks and writing them into the output buffer
-        await self._get_inner_pipeline(shard_spec).read(
-            [
-                (
-                    _ShardingByteGetter(shard_dict, chunk_coords),
-                    chunk_spec,
-                    chunk_selection,
-                    out_selection,
-                    is_complete_shard,
-                )
-                for chunk_coords, chunk_selection, out_selection, is_complete_shard in indexer
-            ],
-            out,
-        )
+        await self._read_inner(shard_dict, shard_spec, indexer, out)
 
         return out
+
+    async def _read_inner(
+        self,
+        shard: ShardMapping,
+        spec: ArraySpec,
+        indexer: Iterable[ChunkProjection],
+        out: NDBuffer,
+    ) -> None:
+        pipeline = self._get_inner_pipeline(spec)
+        chunk_spec = self._get_chunk_spec(spec)
+        requests = [
+            (_ShardingByteGetter(shard, coords), chunk_spec, selection, dest, complete)
+            for coords, selection, dest, complete in indexer
+        ]
+        if _in_chunk_worker.get():
+            for request in requests:
+                await pipeline.read([request], out)
+        else:
+            await pipeline.read(requests, out)
 
     def _shard_coords(
         self, coords: tuple[int, ...], grid: ChunkGrid
@@ -1119,25 +1117,27 @@ class ShardingCodec(
     def _is_raw_shard(self) -> bool:
         return len(self.codecs) == 1 and type(self.codecs[0]) is BytesCodec
 
+    @property
+    def _can_decode_whole_chunks(self) -> bool:
+        # Keep custom codecs and partial reads of nested shards on the pipeline.
+        return all(
+            type(c) in (BytesCodec, BloscCodec, ZstdCodec, GzipCodec, Crc32cCodec)
+            and type(c).decode is BaseCodec.decode
+            for c in self.codecs
+        )
+
     def _chunk_reader(
-        self, byte_getter: ByteGetter, shard_spec: ArraySpec, coords: set[tuple[int, ...]]
+        self,
+        byte_getter: ByteGetter,
+        shard_spec: ArraySpec,
+        coords: set[tuple[int, ...]],
+        crops: dict[tuple[int, ...], tuple[slice, ...]] | None,
     ) -> Callable[
         [tuple[tuple[int, ...], ...]], Awaitable[dict[tuple[int, ...], NDBuffer | None] | None]
     ]:
         """Share one fetch across inner reads, including an absent shard."""
         fetch: asyncio.Task[ShardMapping | None] | None = None
         spec = self._get_chunk_spec(shard_spec)
-        transform = (
-            self._get_inner_chunk_transform(shard_spec)
-            # Only fuse known codecs. Nested shards and custom subclasses
-            # must go through the inner pipeline to preserve decode overrides.
-            if all(
-                type(c) in (BytesCodec, BloscCodec, ZstdCodec, GzipCodec, Crc32cCodec)
-                and type(c).decode is BaseCodec.decode
-                for c in self.codecs
-            )
-            else None
-        )
 
         async def read(
             batch: tuple[tuple[int, ...], ...],
@@ -1152,14 +1152,18 @@ class ShardingCodec(
                 shard = await fetch
             if shard is None:
                 return None
-            if transform is None:
-                # Keep the outer worker budget even when the pipeline batches
-                # multiple decodes concurrently.
+            if crops is not None:
+                from zarr.core.codec_pipeline import _read_gather_block
+
                 pipeline = self._get_inner_pipeline(shard_spec)
-                blocks = {}
-                for c in batch:
-                    (blocks[c],) = await pipeline.decode([(shard.get(c), spec)])
-                return blocks
+                return {
+                    c: await _read_gather_block(
+                        pipeline, None, _ShardingByteGetter(shard, c), spec, crops[c]
+                    )
+                    for c in batch
+                }
+
+            transform = self._get_inner_chunk_transform(shard_spec)
 
             def decode(data: ShardMapping) -> dict[tuple[int, ...], NDBuffer | None]:
                 return {
@@ -1204,7 +1208,6 @@ class ShardingCodec(
     ) -> NDBuffer | None:
         shard_shape = shard_spec.shape
         chunk_shape = self.chunk_shape
-        chunk_spec = self._get_chunk_spec(shard_spec)
 
         indexer = get_indexer(
             selection,
@@ -1224,20 +1227,7 @@ class ShardingCodec(
         if shard_dict is None:
             return None
 
-        # decoding chunks and writing them into the output buffer
-        await self._get_inner_pipeline(shard_spec).read(
-            [
-                (
-                    _ShardingByteGetter(shard_dict, chunk_coords),
-                    chunk_spec,
-                    chunk_selection,
-                    out_selection,
-                    is_complete_shard,
-                )
-                for chunk_coords, chunk_selection, out_selection, is_complete_shard in indexer
-            ],
-            out,
-        )
+        await self._read_inner(shard_dict, shard_spec, indexer, out)
 
         if hasattr(indexer, "sel_shape"):
             return out.reshape(indexer.sel_shape)
@@ -1641,7 +1631,7 @@ class ShardingCodec(
     def _inner_codecs_sync_capable(self) -> bool:
         # _codec_supports_sync (not bare isinstance) so a nested sharding codec
         # with an async-only inner chain propagates its opt-out outward.
-        return not self._uses_batch_methods() and all(_codec_supports_sync(c) for c in self.codecs)
+        return all(_codec_supports_sync(c) for c in self.codecs)
 
     def _index_codecs_sync_capable(self) -> bool:
         return all(_codec_supports_sync(c) for c in self.index_codecs)

@@ -765,6 +765,36 @@ async def test_busy_fused_worker_does_not_block_other_pipeline(
         assert_array_equal(result, DATA)
 
 
+async def test_one_fused_worker_decodes_one_shard_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from zarr.codecs import ZstdCodec
+
+    data = np.arange(1, 33)
+    to_thread = asyncio.to_thread
+    submissions = 0
+
+    async def observe(*args: Any, **kwargs: Any) -> Any:
+        nonlocal submissions
+        submissions += 1
+        return await to_thread(*args, **kwargs)
+
+    with zarr.config.set(
+        {
+            "codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline",
+            "codec_pipeline.max_workers": 1,
+            "async.concurrency": None,
+        }
+    ):
+        a = zarr.create_array(
+            {}, data=data, chunks=(1,), shards=data.shape, compressors=ZstdCodec()
+        )
+        monkeypatch.setattr(asyncio, "to_thread", observe)
+        (result,) = await gather_async([a.lazy[:]])
+    assert_array_equal(result, data)
+    assert submissions == 1
+
+
 def test_pipeline_receives_one_batch_per_source(monkeypatch: pytest.MonkeyPatch) -> None:
     from zarr.abc.codec import CodecPipeline
     from zarr.core.codec_pipeline import BatchedCodecPipeline

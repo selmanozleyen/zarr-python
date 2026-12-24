@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import replace
 from functools import partial
-from itertools import batched
+from itertools import batched, chain, islice
 from math import prod
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +36,16 @@ type _Destination = tuple[ChunkRead, npt.NDArray[Any]]
 
 
 type _Job = Callable[[], Awaitable[None]]
+
+
+def _bounding_box(requests: list[_Destination]) -> tuple[slice, ...]:
+    box = requests[0][0].crop
+    if len(requests) == 1:
+        return box
+    return tuple(
+        slice(min(p.crop[d].start for p, _ in requests), max(p.crop[d].stop for p, _ in requests))
+        for d in range(len(box))
+    )
 
 
 def _place(
@@ -113,29 +123,11 @@ def _chunk_jobs(
     if metadata.zarr_format == 2:
         config = replace(config, order=metadata.order)
     prototype = default_buffer_prototype()
-    chunks: dict[tuple[int, ...], dict[tuple[int, ...], list[_Destination]]] = {}
-    for request, out in reads:
-        # Logical parts can differ from physical chunks, especially inside shards.
-        if isinstance(request, ChunkPlan) and request.dimension_grids == grids:
-            plan = request
-        else:
-            plan = plan_chunks(request.transform, grids)
-        for piece in iter_chunk_reads(plan.partition()):
-            if sharding is not None:
-                coords, inner = sharding._shard_coords(piece.chunk_coords, grid)
-            else:
-                coords, inner = piece.chunk_coords, ()
-            chunks.setdefault(coords, {}).setdefault(inner, []).append((piece, out))
-
-    # Split large shards into independent decode jobs. Coalesce small inner
-    # chunks when this source alone already supplies enough work for the pool.
     batch_size = 1
-    if sharding is not None:
-        count = sum(map(len, chunks.values()))
-        batch_size = max(1, (count + limit - 1) // limit)
 
-    def jobs(coords: tuple[int, ...]) -> _Job | Iterator[_Job]:
-        groups = chunks[coords]
+    def jobs(
+        coords: tuple[int, ...], groups: dict[tuple[int, ...], list[_Destination]]
+    ) -> _Job | Iterator[_Job]:
         key = metadata.encode_chunk_key(coords)
         spec = _get_chunk_spec(metadata, grid, coords, config, prototype)
         getter = source.store_path / key
@@ -145,7 +137,12 @@ def _chunk_jobs(
                 raise ChunkNotFoundError(f"Chunk {key} not found in store '{source.store_path}'")
 
         if sharding is not None:
-            read = sharding._chunk_reader(getter, spec, set(groups))
+            crops = (
+                None
+                if sharding._can_decode_whole_chunks
+                else {c: _bounding_box(targets) for c, targets in groups.items()}
+            )
+            read = sharding._chunk_reader(getter, spec, set(groups), crops)
 
             async def inner_job(batch: tuple[tuple[int, ...], ...]) -> None:
                 blocks = await read(batch)
@@ -153,7 +150,10 @@ def _chunk_jobs(
                     check_missing()
                 for inner_coord in batch:
                     _place(
-                        None if blocks is None else blocks[inner_coord], groups[inner_coord], spec
+                        None if blocks is None else blocks[inner_coord],
+                        groups[inner_coord],
+                        spec,
+                        None if crops is None else crops[inner_coord],
                     )
 
             # Raw inner chunks need only slicing. Keep a single job per fetch.
@@ -161,15 +161,7 @@ def _chunk_jobs(
                 return partial(inner_job, tuple(groups))
             return (partial(inner_job, batch) for batch in batched(groups, batch_size))
         requests = groups[()]
-        box = requests[0][0].crop
-        if len(requests) > 1:
-            box = tuple(
-                slice(
-                    min(p.crop[d].start for p, _ in requests),
-                    max(p.crop[d].stop for p, _ in requests),
-                )
-                for d in range(len(coords))
-            )
+        box = _bounding_box(requests)
 
         async def regular_job() -> None:
             block = await _read_gather_block(pipeline, decoder, getter, spec, box)
@@ -179,5 +171,32 @@ def _chunk_jobs(
 
         return regular_job
 
-    for coord in chunks:
-        yield jobs(coord)
+    chunks: dict[tuple[int, ...], dict[tuple[int, ...], list[_Destination]]] = {}
+    for request, out in reads:
+        # Logical parts can differ from physical chunks, especially inside shards.
+        if isinstance(request, ChunkPlan) and request.dimension_grids == grids:
+            plan = request
+        else:
+            plan = plan_chunks(request.transform, grids)
+        pieces = iter_chunk_reads(plan.partition())
+        if sharding is None and len(reads) == 1:
+            # Start the first reads immediately. Plan the rest in bounded
+            # batches to avoid interleaving expensive projections with every GET.
+            for piece in chain(islice(pieces, limit), chain.from_iterable(batched(pieces, 128))):
+                yield jobs(piece.chunk_coords, {(): [(piece, out)]})
+            return
+        for piece in pieces:
+            if sharding is not None:
+                coords, inner = sharding._shard_coords(piece.chunk_coords, grid)
+            else:
+                coords, inner = piece.chunk_coords, ()
+            chunks.setdefault(coords, {}).setdefault(inner, []).append((piece, out))
+
+    # Split large shards into independent decode jobs. Coalesce small inner
+    # chunks when this source alone already supplies enough work for the pool.
+    if sharding is not None:
+        count = sum(map(len, chunks.values()))
+        batch_size = max(1, (count + limit - 1) // limit)
+
+    for coord, groups in chunks.items():
+        yield jobs(coord, groups)

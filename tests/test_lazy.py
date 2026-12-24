@@ -302,34 +302,81 @@ async def test_sharded_scalar_string(dtype: str) -> None:
         assert_array_equal(result, data)
 
 
-@pytest.mark.parametrize("shards", [None, (8,)])
-def test_nested_shard_respects_inner_codec(shards: tuple[int, ...] | None) -> None:
+@pytest.mark.parametrize("pipeline", ["BatchedCodecPipeline", "FusedCodecPipeline"])
+def test_sharded_reads_keep_pipeline_codec_semantics(
+    pipeline: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zarr.codecs import ZstdCodec
+
+    data = np.arange(1, 9)
+    store = MemoryStore()
+    with zarr.config.set({"codec_pipeline.path": f"zarr.core.codec_pipeline.{pipeline}"}):
+        zarr.create_array(store, data=data, chunks=(2,), shards=(8,), compressors=ZstdCodec())
+        # Existing Fused shards were written using the single-chunk methods.
+        # An override of only the batch method must not change that dispatch.
+        calls = []
+        decode = ZstdCodec.decode
+
+        async def observe(self: ZstdCodec, batch: Any) -> Any:
+            calls.append(1)
+            return await decode(self, batch)
+
+        monkeypatch.setattr(ZstdCodec, "decode", observe)
+        a = zarr.open_array(store, mode="r")
+        for read in (lambda: a[:], a.lazy.result):
+            calls.clear()
+            assert_array_equal(read(), data)
+            assert bool(calls) == (pipeline == "BatchedCodecPipeline")
+
+
+@pytest.mark.parametrize("pipeline", ["BatchedCodecPipeline", "FusedCodecPipeline"])
+def test_nested_shard_reads_only_selected_leaf(pipeline: str) -> None:
     from zarr.codecs import BytesCodec, ShardingCodec, ZstdCodec
 
-    class Invert(ZstdCodec):
-        async def encode(self, chunks_and_specs: Any) -> Any:
-            return await super().encode([(invert(chunk), spec) for chunk, spec in chunks_and_specs])
-
-        async def decode(self, chunks_and_specs: Any) -> Any:
-            return [invert(chunk) for chunk in await super().decode(chunks_and_specs)]
-
-    def invert(chunk: Any) -> Any:
-        return None if chunk is None else type(chunk).from_array_like(~chunk.as_numpy_array())
-
-    data = np.arange(8, dtype="i4")
-    inner = ShardingCodec(chunk_shape=(2,), codecs=[BytesCodec(), Invert()])
-    a = zarr.create_array(
-        {}, data=data, chunks=(4,), shards=shards, serializer=inner, compressors=None
-    )
-    assert_array_equal(a.lazy.result(), data)
-    with zarr.config.set({"codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline"}):
-        assert_array_equal(a[:], data)
-        assert_array_equal(a.lazy.result(), data)
-        b = zarr.create_array(
-            {}, data=data, chunks=(4,), shards=shards, serializer=inner, compressors=None
+    inner = ShardingCodec(chunk_shape=(1,), codecs=[BytesCodec(), ZstdCodec()])
+    store: dict[str, Any] = {}
+    with zarr.config.set({"codec_pipeline.path": f"zarr.core.codec_pipeline.{pipeline}"}):
+        a = zarr.create_array(
+            store,
+            data=np.arange(1, 17),
+            chunks=(8,),
+            shards=(16,),
+            serializer=inner,
+            compressors=None,
         )
-        assert_array_equal(b.lazy.result(), data)
-    assert_array_equal(b[:], data)
+        # Damage the first leaf. Reading the third must not decode the first.
+        store["c/0"].as_numpy_array()[0] ^= 255
+        assert_array_equal(a.lazy[2:3].result(), [3])
+
+
+async def test_single_view_starts_io_before_planning_all_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zarr_indexing import iteration
+
+    data = np.arange(32)
+    a = zarr.create_array({}, data=data, chunks=(1,), compressors=None)
+    project = iteration.iter_chunk_reads
+    get = a.store.get
+    planned = 0
+    starts = []
+
+    def observe(*args: Any) -> Any:
+        nonlocal planned
+        for piece in project(*args):
+            planned += 1
+            yield piece
+
+    async def read(*args: Any, **kwargs: Any) -> Any:
+        starts.append(planned)
+        return await get(*args, **kwargs)
+
+    monkeypatch.setattr(iteration, "iter_chunk_reads", observe)
+    monkeypatch.setattr(a.store, "get", read)
+    with zarr.config.set({"async.concurrency": 2}):
+        assert_array_equal(await a.async_array.lazy.result(), data)
+    assert starts[0] <= 2
+    assert planned == len(data)
 
 
 async def test_shared_shard_failure_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -376,8 +423,9 @@ def test_fused_full_shard_uses_bulk_decode(monkeypatch: pytest.MonkeyPatch) -> N
         assert_array_equal(a.lazy[::-1].result(), data[::-1])
 
 
-async def test_custom_shard_decodes_share_worker_budget() -> None:
-    from zarr.codecs import GzipCodec
+@pytest.mark.parametrize("nested", [False, True])
+async def test_custom_shard_decodes_share_worker_budget(nested: bool) -> None:
+    from zarr.codecs import BytesCodec, GzipCodec, ShardingCodec
 
     active = peak = 0
 
@@ -394,6 +442,14 @@ async def test_custom_shard_decodes_share_worker_budget() -> None:
 
     data = np.arange(16)
     with zarr.config.set({"async.concurrency": 2, "codec_pipeline.batch_size": 4}):
-        a = zarr.create_array({}, data=data, chunks=(1,), shards=(16,), compressors=CustomGzip())
+        if nested:
+            inner = ShardingCodec(chunk_shape=(1,), codecs=[BytesCodec(), CustomGzip()])
+            a = zarr.create_array(
+                {}, data=data, chunks=(4,), shards=(16,), serializer=inner, compressors=None
+            )
+        else:
+            a = zarr.create_array(
+                {}, data=data, chunks=(1,), shards=(16,), compressors=CustomGzip()
+            )
         assert_array_equal(await a.async_array.lazy.result(), data)
     assert peak == 2

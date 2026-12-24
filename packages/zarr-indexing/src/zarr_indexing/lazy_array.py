@@ -162,6 +162,7 @@ from zarr_indexing._labels import Labels, match_dimensions
 from zarr_indexing._selector import is_bool_scalar
 from zarr_indexing.boundary import (
     SelectionMode,
+    interval_origins,
     normalize_positional_selection,
     split_scalar_axes,
 )
@@ -1158,6 +1159,12 @@ class LazyArray:
             scalar_selection, selection = split_scalar_axes(selection, transform.domain, mode)
             if scalar_selection is not None:
                 transform = transform.select(scalar_selection, "basic")
+        # A valid final coordinate can have an exclusive end outside intp.
+        # Move the origin into the affine map before shifting interval bounds.
+        if mode == "orthogonal" and any(transform.domain.inclusive_min):
+            origins = interval_origins(selection, transform.domain)
+            if origins != transform.domain.inclusive_min:
+                transform = transform.translate_domain_to(origins)
         literal = normalize_positional_selection(selection, transform.domain, mode)
         if mode == "basic":
             # IndexTransform's basic path includes NumPy's `None`/newaxis.

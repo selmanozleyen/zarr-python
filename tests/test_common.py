@@ -14,6 +14,7 @@ from zarr.core.common import (
     ceildiv,
     concurrent_foreach,
     concurrent_iter,
+    concurrent_map,
     parse_bool,
     parse_int,
     parse_name,
@@ -120,8 +121,25 @@ async def test_concurrent_iter_schedules_eagerly() -> None:
     assert results == [0, 1, 2]
 
 
-# todo: test
-def test_concurrent_map() -> None: ...
+@pytest.mark.parametrize("error", [OSError, asyncio.CancelledError])
+async def test_concurrent_map_drains_siblings(error: type[BaseException]) -> None:
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def work(i: int) -> None:
+        if i == 0:
+            await started.wait()
+            raise error
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            finished.set()
+
+    with pytest.raises(error):
+        await asyncio.wait_for(concurrent_map([(0,), (1,)], work), timeout=2)
+    assert finished.is_set()
 
 
 class _Abort(BaseException):
