@@ -202,10 +202,9 @@ When a pipeline overrides the batch method, `gather` calls
 with nonempty requests. Each `GatherRead` pairs a lazy plan with a NumPy
 destination. Inspect `read.plan.transform` for the selection or
 `read.partition.sets` for compact storage-grid run tables. The concurrency
-argument gives the source its share of the chunk workers. Custom batches
-split the budget up front. When all pipelines inherit the default method,
-they share a dynamic pool instead. Delegate
-unsupported batches to
+argument gives each override its share of the chunk workers up front.
+Sources using the default method share the remaining workers and a single
+Fused worker limit. Delegate unsupported batches to
 `await super().read_gather(array, reads, concurrency=concurrency)`.
 
 ## `CacheStore`

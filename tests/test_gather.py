@@ -829,3 +829,35 @@ def test_pipeline_receives_one_batch_per_source(monkeypatch: pytest.MonkeyPatch)
     assert_array_equal(axis.chunk, [0, 1])
     assert_array_equal(axis.extent, [2, 3, 2, 2, 2])
     assert_array_equal(out, DATA[np.r_[6:10, 1:4, 6:10]])
+
+
+async def test_custom_source_preserves_shared_fused_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from zarr.abc.codec import CodecPipeline
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+
+    with zarr.config.set({"codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline"}):
+        fused = [make_array() for _ in range(2)]
+    other = make_array()
+
+    async def delegate(self: CodecPipeline, *args: Any, **kwargs: Any) -> None:
+        await CodecPipeline.read_gather(self, *args, **kwargs)
+
+    active = 0
+    get = MemoryStore.get
+
+    async def read(self: MemoryStore, *args: Any, **kwargs: Any) -> Any:
+        nonlocal active
+        if self is not other.store:
+            active += 1
+            await asyncio.sleep(0)
+            assert active == 1
+            active -= 1
+        return await get(self, *args, **kwargs)
+
+    monkeypatch.setattr(BatchedCodecPipeline, "read_gather", delegate)
+    monkeypatch.setattr(MemoryStore, "get", read)
+    with zarr.config.set({"async.concurrency": 6, "codec_pipeline.max_workers": 1}):
+        results = await gather_async([a.lazy[:] for a in [*fused, other]])
+    assert_array_equal(results, [DATA] * 3)

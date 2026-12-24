@@ -149,23 +149,15 @@ async def gather_async(
     return outs
 
 
-async def _custom_gather(arrays: dict[int, tuple[AsyncArray[Any], list[_Read]]]) -> None:
-    # Split the configured budget between active sources, then between chunks.
-    limit = zarr_config.get("async.concurrency") or 1000
-    workers = min(limit, len(arrays))
-    per_source = limit // workers
+async def _read_custom(source: AsyncArray[Any], pairs: list[_Read], limit: int) -> None:
+    from zarr_indexing import dimension_grids_from_chunks, plan_chunks
 
-    async def read_source(source: AsyncArray[Any], pairs: list[_Read]) -> None:
-        from zarr_indexing import dimension_grids_from_chunks, plan_chunks
-
-        grid = source._chunk_grid
-        grids = dimension_grids_from_chunks(
-            grid.chunk_shape if grid.is_regular else grid.chunk_sizes, source.shape
-        )
-        reads = [GatherRead(plan_chunks(view.transform, grids), dest) for view, dest in pairs]
-        await source.codec_pipeline.read_gather(source, reads, concurrency=per_source)
-
-    await concurrent_foreach(arrays.values(), read_source, workers)
+    grid = source._chunk_grid
+    grids = dimension_grids_from_chunks(
+        grid.chunk_shape if grid.is_regular else grid.chunk_sizes, source.shape
+    )
+    reads = [GatherRead(plan_chunks(view.transform, grids), dest) for view, dest in pairs]
+    await source.codec_pipeline.read_gather(source, reads, concurrency=limit)
 
 
 async def _execute(
@@ -179,15 +171,29 @@ async def _execute(
         if out.size:
             arrays.setdefault(id(source), (source, []))[1].append((request, out))
 
-    if use_hooks and any(
-        type(a.codec_pipeline).read_gather is not CodecPipeline.read_gather
-        for a, _ in arrays.values()
-    ):
-        await _custom_gather(arrays)
-        return
-
     if limit is None:
         limit = zarr_config.get("async.concurrency") or 1000
+    if use_hooks and arrays:
+        overrides = [
+            key
+            for key, (a, _) in arrays.items()
+            if type(a.codec_pipeline).read_gather is not CodecPipeline.read_gather
+        ]
+        if overrides:
+            share = max(1, limit // len(arrays))
+            jobs: list[_Job] = [partial(_read_custom, *arrays.pop(key), share) for key in overrides]
+            if arrays:
+                # All default readers must share a single Fused worker cap.
+                remaining = max(1, limit - len(overrides) * share)
+                jobs.append(partial(_execute_default, arrays, remaining))
+            await concurrent_foreach(((job,) for job in jobs), _run, min(limit, len(jobs)))
+            return
+    await _execute_default(arrays, limit)
+
+
+async def _execute_default(
+    arrays: dict[int, tuple[AsyncArray[Any], list[_Read]]], limit: int
+) -> None:
     queues: list[Iterator[_Job | Iterator[_Job]]] = []
     fused: list[Iterator[_Job | Iterator[_Job]]] = []
     workers = limit
