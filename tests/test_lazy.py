@@ -24,6 +24,7 @@ from zarr.testing.strategies import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Literal
 
     from zarr.types import AnyArray
 
@@ -321,6 +322,31 @@ def test_sharded_reads_keep_pipeline_codec_semantics(
             assert bool(calls) == (pipeline == "BatchedCodecPipeline")
 
 
+@pytest.mark.parametrize("pipeline", ["BatchedCodecPipeline", "FusedCodecPipeline"])
+def test_nested_shard_skips_unselected_leaves(pipeline: str) -> None:
+    from zarr_indexing import Intervals
+
+    from zarr.codecs import BytesCodec, ShardingCodec, ZstdCodec
+
+    inner = ShardingCodec(chunk_shape=(1,), codecs=[BytesCodec(), ZstdCodec()])
+    store: dict[str, Any] = {}
+    with zarr.config.set({"codec_pipeline.path": f"zarr.core.codec_pipeline.{pipeline}"}):
+        a = zarr.create_array(
+            store,
+            data=np.arange(1, 17),
+            chunks=(8,),
+            shards=(16,),
+            serializer=inner,
+            compressors=None,
+        )
+        # Damage the first leaf. Reading the third must not decode the first.
+        store["c/0"].as_numpy_array()[0] ^= 255
+        assert_array_equal(a[2:3], [3])
+        assert_array_equal(a.lazy[2:3].result(), [3])
+        runs = Intervals([7, 2], [8, 3])
+        assert_array_equal(a.lazy.oindex[runs].result(), [8, 3])
+
+
 async def test_single_view_starts_io_before_planning_all_chunks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -395,6 +421,131 @@ def test_fused_full_shard_uses_bulk_decode(monkeypatch: pytest.MonkeyPatch) -> N
         assert_array_equal(a.lazy[::-1].result(), data[::-1])
 
 
+@pytest.mark.parametrize("nested", [False, True])
+async def test_custom_shard_decodes_share_worker_budget(nested: bool) -> None:
+    from zarr.codecs import BytesCodec, GzipCodec, ShardingCodec
+
+    active = peak = 0
+
+    class CustomGzip(GzipCodec):
+        async def _decode_single(self, *args: Any, **kwargs: Any) -> Any:
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            try:
+                await asyncio.sleep(0)
+                return await super()._decode_single(*args, **kwargs)
+            finally:
+                active -= 1
+
+    data = np.arange(16)
+    with zarr.config.set({"async.concurrency": 2, "codec_pipeline.batch_size": 4}):
+        if nested:
+            inner = ShardingCodec(chunk_shape=(1,), codecs=[BytesCodec(), CustomGzip()])
+            a = zarr.create_array(
+                {}, data=data, chunks=(4,), shards=(16,), serializer=inner, compressors=None
+            )
+        else:
+            a = zarr.create_array(
+                {}, data=data, chunks=(1,), shards=(16,), compressors=CustomGzip()
+            )
+        assert_array_equal(await a.async_array.lazy.result(), data)
+    assert peak == 2
+
+
+@pytest.mark.parametrize("pipeline", ["BatchedCodecPipeline", "FusedCodecPipeline"])
+async def test_nested_shard_skips_corrupt_gap(pipeline: str) -> None:
+    from zarr_indexing import Intervals
+
+    from zarr.codecs import BytesCodec, Crc32cCodec, ShardingCodec
+
+    inner = ShardingCodec(chunk_shape=(1,), codecs=[BytesCodec(), Crc32cCodec()])
+    middle = ShardingCodec(chunk_shape=(4,), codecs=[inner], index_location="start")
+    store: dict[str, Any] = {}
+    with zarr.config.set({"codec_pipeline.path": f"zarr.core.codec_pipeline.{pipeline}"}):
+        data = np.arange(1, 17, dtype="u1")
+        a = zarr.create_array(
+            store, data=data, chunks=(8,), shards=(16,), serializer=middle, compressors=None
+        )
+        # The middle index precedes its two children. Each leaf has a one-byte
+        # payload and four checksum bytes. Damage the second leaf.
+        store["c/0"].as_numpy_array()[middle._shard_index_size((2,)) + 5] ^= 255
+        runs = Intervals([3, 0, 3], [4, 1, 4])
+        assert_array_equal(a.oindex[np.array([3, 0, 3])], [4, 1, 4])
+        assert_array_equal(await a.async_array.lazy.oindex[runs].result(), [4, 1, 4])
+        with pytest.raises(ValueError, match="checksum"):
+            a[1:2]
+        with pytest.raises(ValueError, match="checksum"):
+            await a.async_array.lazy[1:2].result()
+
+
+@pytest.mark.parametrize("location", ["start", "end"])
+def test_nested_shard_ranges(
+    monkeypatch: pytest.MonkeyPatch, location: Literal["start", "end"]
+) -> None:
+    from zarr_indexing import Intervals
+
+    from zarr.codecs import BytesCodec, ShardingCodec
+
+    leaf = ShardingCodec(chunk_shape=(1,), codecs=[BytesCodec()], index_location=location)
+    middle = ShardingCodec(chunk_shape=(4,), codecs=[leaf])
+    data = np.arange(1, 17, dtype="i4")
+    a = zarr.create_array(
+        {},
+        data=data,
+        chunks=(8,),
+        shards=(16,),
+        serializer=middle,
+        compressors=None,
+        config={"sharding_coalesce_max_gap_bytes": 0},
+    )
+    sizes = []
+    get = a.store.get
+
+    async def record(*args: Any, **kwargs: Any) -> Any:
+        buf = await get(*args, **kwargs)
+        assert buf is not None
+        sizes.append(len(buf))
+        return buf
+
+    monkeypatch.setattr(a.store, "get", record)
+    runs = Intervals([0, 3, 7, 0], [1, 4, 8, 1])
+    assert_array_equal(a.lazy.oindex[runs].result(), [1, 4, 8, 1])
+    # One outer index, one middle index, two inner indexes and three leaf payloads.
+    assert (
+        sum(sizes)
+        == 2 * middle._shard_index_size((2,)) + 2 * leaf._shard_index_size((4,)) + 3 * data.itemsize
+    )
+    sizes.clear()
+    assert_array_equal(a.lazy[:].result(), data)
+    assert len(sizes) == 1
+
+
+@pytest.mark.parametrize("pipeline", ["BatchedCodecPipeline", "FusedCodecPipeline"])
+@pytest.mark.parametrize("offset_byte", [0, 255])
+def test_nested_corrupt_offset_is_not_missing(pipeline: str, offset_byte: int) -> None:
+    from zarr.codecs import BytesCodec, ShardingCodec
+
+    store: dict[str, Any] = {}
+    inner = ShardingCodec(
+        chunk_shape=(1,), codecs=[BytesCodec()], index_codecs=[BytesCodec()], index_location="start"
+    )
+    with zarr.config.set({"codec_pipeline.path": f"zarr.core.codec_pipeline.{pipeline}"}):
+        a = zarr.create_array(
+            store,
+            data=np.arange(1, 17, dtype="i4"),
+            chunks=(8,),
+            shards=(16,),
+            serializer=inner,
+            compressors=None,
+        )
+        # Point inside the index or set only the offset to the missing sentinel.
+        store["c/0"].as_numpy_array().view("u1")[:8] = offset_byte
+        for view in (a.lazy[:1], a.lazy[:]):
+            with pytest.raises(ValueError, match="Nested chunk range"):
+                view.result()
+
+
 def test_changed_inner_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
     from zarr.core.codec_pipeline import BatchedCodecPipeline
 
@@ -410,3 +561,30 @@ def test_changed_inner_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
         expected = np.arange(8) + 100
         assert_array_equal(a[:], expected)
         assert_array_equal(a.lazy[:].result(), expected)
+
+
+def test_lazy_byteswap_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from zarr.codecs import BytesCodec
+
+    data = np.arange(1024, dtype="i8")
+    a = zarr.create_array(
+        {},
+        data=data,
+        chunks=data.shape,
+        shards=data.shape,
+        serializer=BytesCodec(endian="big" if sys.byteorder == "little" else "little"),
+        compressors=None,
+    )
+    sizes = []
+    decode = BytesCodec._decode_sync
+
+    def observe(self: BytesCodec, buf: Any, spec: Any) -> Any:
+        if spec.dtype.to_native_dtype() == data.dtype:
+            sizes.append(len(buf))
+        return decode(self, buf, spec)
+
+    monkeypatch.setattr(BytesCodec, "_decode_sync", observe)
+    assert_array_equal(a.lazy[42:43].result(), data[42:43])
+    assert sizes == [data.itemsize]
