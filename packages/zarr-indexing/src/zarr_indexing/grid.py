@@ -733,6 +733,9 @@ class EdgeDimensionGrid:
             )
         return self.sizes[chunk_ix]
 
+    # Every edge is an exact data length, including the last one.
+    data_size = chunk_size
+
     def indices_to_chunks(self, indices: npt.NDArray[np.intp]) -> npt.NDArray[np.intp]:
         """Vectorized `index_to_chunk` over an array of global source indices.
 

@@ -46,6 +46,33 @@ class CountingSource:
         return self._array[key]
 
 
+def test_explicit_grid_clips_partial_tail() -> None:
+    from types import SimpleNamespace
+
+    from zarr_indexing.grid import FixedDimension
+
+    class Source(CountingSource):
+        metadata = None
+
+    data = np.arange(5)
+    dim = FixedDimension(size=2, extent=5)
+    grid = SimpleNamespace(
+        extent=dim.extent,
+        index_to_chunk=dim.index_to_chunk,
+        indices_to_chunks=dim.indices_to_chunks,
+        chunk_offset=dim.chunk_offset,
+        chunk_size=dim.chunk_size,
+    )
+    with pytest.raises(TypeError, match="data_size"):
+        LazyArray.from_zarr(Source(data, (2,)), grids=(grid,))
+    view = LazyArray.from_zarr(Source(data, (2,)), grids=(dim,))
+    (result,) = iter_values([view])
+    np.testing.assert_array_equal(result, data)
+    out = np.empty_like(data)
+    list(iter_filled([(view, out)]))
+    np.testing.assert_array_equal(out, data)
+
+
 class WritableSource(CountingSource):
     """A source that counts writes too."""
 
