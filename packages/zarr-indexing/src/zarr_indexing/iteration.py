@@ -220,11 +220,10 @@ def _box_drops(partition: GridPartition) -> tuple[int, ...] | None:
     if len(dims) - len(drop) != len(shape):
         return None
 
-    # One-dimensional results can use temporary indices during placement.
+    # One interval axis can use temporary indices alongside basic slices.
     # For fragmented outer products, keep the general projection path.
     if (
-        len(shape) > 1
-        and runs
+        len(runs) > 1
         and prod(a.extent.size for a in runs) >= 256 * prod(a.chunk.size for a in runs)
         and prod(int(a.extent.max(initial=0)) for a in runs) <= 32
     ):
@@ -253,7 +252,7 @@ def _boxes(
     # Each table already groups fragments by chunk. Take the product of
     # chunk rows here and defer the product of fragments until placement.
     # Multiple index arrays would pair coordinates instead of taking their product.
-    allow_indices = len(axes) - len(drop) == 1
+    allow_indices = sum(isinstance(axis, IntervalSet) for axis in axes) == 1
     columns: list[list[_AxisGroup]] = []
     for axis in axes:
         if isinstance(axis, IndexedSet):
