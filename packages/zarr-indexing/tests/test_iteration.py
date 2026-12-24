@@ -492,16 +492,18 @@ def test_copying_costs_what_a_piece_spans(key: Any) -> None:
     assert peak < 1 << 16
 
 
-@pytest.mark.parametrize("length", [1, 2])
-def test_fragmented_axes_use_vectorized_placement(length: int) -> None:
+@pytest.mark.parametrize(("length", "last"), [(1, 1), (2, 2), (1, 6)])
+def test_fragmented_axes_use_vectorized_placement(length: int, last: int) -> None:
     data = np.arange(256**2).reshape(256, 256)
     start = np.arange(0, 256, 4)[::-1]
-    runs = Intervals(start, start + length)
+    stops = start + length
+    stops[-1] = start[-1] + last
+    runs = Intervals(start, stops)
     view = LazyArray.from_numpy(data).with_parts(data.shape).oindex[runs, runs]
 
     out = WritableSource(np.empty(view.shape, dtype=int), None)
     list(iter_filled([(view, out)]))
-    indices = (start[:, None] + np.arange(length)).ravel()
+    indices = np.r_[(start[:-1, None] + np.arange(length)).ravel(), :last]
     np.testing.assert_array_equal(out._array, data[np.ix_(indices, indices)])
     assert out.writes == 1
 

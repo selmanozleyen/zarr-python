@@ -812,7 +812,9 @@ def _interval_set(out_dim: int, m: IntervalArrayMap, dg: DimensionGridLike) -> I
     unique_start, unique_extent = _chunk_bounds(dg, np.asarray(unique, dtype=np.intp))
     c_start = unique_start[inverse]
     lo = np.maximum(starts[interval], c_start)
-    hi = np.minimum(last[interval], c_start + (unique_extent[inverse] - 1))
+    # The chunk may end beyond intp even when all requested coordinates fit.
+    local_start = lo - c_start
+    extent = np.minimum(last[interval] - lo + 1, unique_extent[inverse] - local_start)
     order = np.argsort(inverse, kind="stable")
     counts = np.bincount(inverse, minlength=unique.size)
     return IntervalSet(
@@ -822,8 +824,8 @@ def _interval_set(out_dim: int, m: IntervalArrayMap, dg: DimensionGridLike) -> I
         chunk_start=unique_start,
         chunk_extent=unique_extent,
         pointer=np.concatenate([[0], np.cumsum(counts)]).astype(np.intp),
-        local_start=(lo - c_start)[order],
-        extent=(hi - lo + 1)[order],
+        local_start=local_start[order],
+        extent=extent[order],
         origin=(position[interval] + (lo - starts[interval]))[order],
     )
 
