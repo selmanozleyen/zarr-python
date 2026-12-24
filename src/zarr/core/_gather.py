@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import replace
 from functools import partial
-from itertools import batched
+from itertools import batched, chain, islice
 from math import prod
 from typing import TYPE_CHECKING, Any
 
@@ -178,12 +178,14 @@ def _chunk_jobs(
             plan = request
         else:
             plan = plan_chunks(request.transform, grids)
-        for piece in iter_chunk_reads(plan.partition()):
-            # Each view yields at most one projection per chunk. Stream it
-            # unless we need to group views or share an outer shard fetch.
-            if sharding is None and len(reads) == 1:
+        pieces = iter_chunk_reads(plan.partition())
+        if sharding is None and len(reads) == 1:
+            # Start the first reads immediately. Plan the rest in bounded
+            # batches to avoid interleaving expensive projections with every GET.
+            for piece in chain(islice(pieces, limit), chain.from_iterable(batched(pieces, 128))):
                 yield jobs(piece.chunk_coords, {(): [(piece, out)]})
-                continue
+            return
+        for piece in pieces:
             if sharding is not None:
                 coords, inner = sharding._shard_coords(piece.chunk_coords, grid)
             else:
