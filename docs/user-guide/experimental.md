@@ -96,12 +96,11 @@ On many-core nodes a pool sized to `cpu_count` can oversubscribe workloads that 
 `Array.lazy` and `AsyncArray.lazy` compose selections without reading data.
 Use `await` when materializing a view from an `AsyncArray`. Eager `arr[...]`
 is unchanged. Lazy indexing is backed by
-[`zarr-indexing`](https://zarr.readthedocs.io/projects/zarr-indexing/) and is off by default:
+[`zarr-indexing`](https://zarr.readthedocs.io/projects/zarr-indexing/). Install the indexing package alongside Zarr to enable the accessors.
 
 ```bash
 # From a checkout until the indexing changes are released
-uv sync --extra lazy
-export ZARR_EXPERIMENTAL_LAZY_INDEXING=True  # or zarr.config.set({"experimental_lazy_indexing": True})
+uv sync --group lazy-test
 ```
 
 ```python
@@ -114,9 +113,6 @@ view = async_array.lazy[10:20, ::2]
 values = await view[3:5].oindex[:, [0, 4]].result()
 ```
 
-The flag controls access to `.lazy`. Views created while it is enabled remain
-usable after leaving the configuration context.
-
 A synchronous view also supports `numpy.asarray(view)` and writes through on
 assignment. Asynchronous views are read-only. Await the result before using
 NumPy so a conversion cannot trigger synchronous I/O.
@@ -125,7 +121,8 @@ Views follow zarr-indexing's selection rules, which differ from eager indexing:
 
 - `[...]` takes integers and slices only, including negative steps; pass integer arrays through `.oindex`.
 - `.vindex` applies scalar indices first, so `lazy.vindex[0, ..., [1, 2]]` on shape `(2, 3, 4)` has shape `(3, 2)`, not NumPy's `(2, 3)`.
-- Sharded arrays group reads by shard. Widely spaced selections may read intervening inner chunks. On synchronous views use `view.with_parts_per_axis(arr.read_chunk_sizes)` to partition by inner chunk instead.
+- Sharded arrays group reads by shard. The built-in executor plans against inner chunks when the codec supports partial decoding.
+- On synchronous views, `with_parts()` and `unpartitioned()` change the logical grid exposed by `parts()`. Zarr can schedule reads on a different physical grid. Passing `view.result(parts=tuple(view.parts()))` requests per-part execution, which can serialize reads and fetch a storage chunk more than once.
 - A view does not follow a later `resize`; take a new one.
 - The view inherits Zarr v3 dimension names.
 

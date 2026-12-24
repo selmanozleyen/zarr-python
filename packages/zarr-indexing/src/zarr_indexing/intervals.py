@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -142,7 +143,17 @@ def index_extremes(m: ArrayMap) -> tuple[int, int]:
     return int(m.index_array.min()), int(m.index_array.max())
 
 
-class IntervalArrayMap(ArrayMap):
+@dataclass(frozen=True, slots=True, init=False, eq=False, repr=False)
+class _IntervalFields(ArrayMap):
+    """Constructor fields for dataclasses.replace. Never read the derived array to copy a map."""
+
+    index_array: npt.NDArray[np.integer[Any]] = field(init=False)
+    intervals: Intervals
+    axis: int
+    ndim: int
+
+
+class IntervalArrayMap(_IntervalFields):
     """An `ArrayMap` whose index array is `Intervals` along one input axis, stored as intervals.
 
     It is the same map as the `ArrayMap` of `intervals.indices()`: it compares,
@@ -150,13 +161,7 @@ class IntervalArrayMap(ArrayMap):
     time an operation asks for it. Chunk planning and pickling use the intervals.
     """
 
-    __slots__ = ("_index_array", "_shape", "axis", "intervals")
-
-    intervals: Intervals
-    """The selected indices, as intervals."""
-
-    axis: int
-    """The input axis the indices vary along."""
+    __slots__ = ("_index_array", "_shape")
 
     _shape: tuple[int, ...]
     _index_array: npt.NDArray[np.intp] | None
@@ -167,6 +172,7 @@ class IntervalArrayMap(ArrayMap):
         shape = (1,) * axis + (intervals.size,) + (1,) * (ndim - axis - 1)
         object.__setattr__(self, "intervals", intervals)
         object.__setattr__(self, "axis", axis)
+        object.__setattr__(self, "ndim", ndim)
         object.__setattr__(self, "_shape", shape)
         object.__setattr__(self, "offset", offset)
         object.__setattr__(self, "stride", stride)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import pickle
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -388,6 +389,36 @@ def test_plan_maps_every_cell_like_the_index_list(shift: Any, chunks: Any) -> No
     )
 
 
+def test_intervals_drop_indexed_axis_label() -> None:
+    view = LazyArray.from_numpy(np.arange(12).reshape(4, 3)).with_dim_names(["row", "col"])
+    runs = view.oindex[Intervals([2, 0, 2], [4, 1, 4]), :]
+    expanded = view.oindex[[2, 3, 0, 2, 3], :]
+    assert runs.transform.domain.labels == expanded.transform.domain.labels
+    np.testing.assert_array_equal(runs.result(), expanded.result())
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 4])
+def test_last_chunk_exclusive_bound_can_exceed_intp(chunk_size: int) -> None:
+    end = int(np.iinfo(np.intp).max) + 1
+    length = min(2, chunk_size)
+    transform = IndexTransform.from_shape((length,)).oindex[Intervals([0], [length])]
+    transform = transform.translate((end - chunk_size,))
+    grids = dimension_grids_from_chunks((chunk_size,), shape=(end,))
+    (projection,) = plan_chunks(transform, grids)
+    assert projection.chunk_transform.domain.shape == (length,)
+    assert projection.coverage == ("full" if chunk_size == length else "partial")
+
+
+@pytest.mark.usefixtures("no_full_list")
+def test_replace_affine_preserves_intervals() -> None:
+    m = IndexTransform.from_shape((10, 2)).oindex[Intervals([5, 1], [9, 3]), :].output[0]
+    assert isinstance(m, IntervalArrayMap)
+    updated = replace(m, offset=4, stride=2)
+    assert updated.intervals is m.intervals
+    assert updated.shape == (6, 1)
+    assert (updated.offset, updated.stride) == (4, 2)
+
+
 @pytest.mark.usefixtures("no_full_list")
 def test_read_boxes_for_repeated_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     data = np.arange(120).reshape(12, 10)
@@ -448,21 +479,40 @@ def test_read_general_projection_with_shifted_origin() -> None:
     np.testing.assert_array_equal(out, data[[9, 1, 10, 0]])
 
 
-def test_intervals_drop_indexed_axis_label() -> None:
-    view = LazyArray.from_numpy(np.arange(12).reshape(4, 3)).with_dim_names(["row", "col"])
-    runs = view.oindex[Intervals([2, 0, 2], [4, 1, 4]), :]
-    expanded = view.oindex[[2, 3, 0, 2, 3], :]
-    assert runs.transform.domain.labels == expanded.transform.domain.labels
-    np.testing.assert_array_equal(runs.result(), expanded.result())
+def test_plan_only_resolves_interval_runs_at_placement(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = np.arange(600)
+    starts = np.arange(0, 600, 5)
+    t = IndexTransform.from_shape(data.shape).oindex[Intervals(starts, starts + 2)]
+    p = plan_chunks(t, dimension_grids_from_chunks((100,), data.shape)).partition()
+    with monkeypatch.context() as m:
+        m.setattr(IntervalSet, "run", None)
+        reads = list(iter_chunk_reads(p))
+    for _ in range(2):
+        out = np.empty(t.domain.shape, dtype=data.dtype)
+        for read in reads:
+            start = read.chunk_coords[0] * 100
+            read.place(data[start : start + 100][read.crop], out)
+        np.testing.assert_array_equal(out, data.reshape(-1, 5)[:, :2].ravel())
 
 
-@pytest.mark.parametrize("chunk_size", [1, 2, 4])
-def test_last_chunk_exclusive_bound_can_exceed_intp(chunk_size: int) -> None:
-    end = int(np.iinfo(np.intp).max) + 1
-    length = min(2, chunk_size)
-    transform = IndexTransform.from_shape((length,)).oindex[Intervals([0], [length])]
-    transform = transform.translate((end - chunk_size,))
-    grids = dimension_grids_from_chunks((chunk_size,), shape=(end,))
-    (projection,) = plan_chunks(transform, grids)
-    assert projection.chunk_transform.domain.shape == (length,)
-    assert projection.coverage == ("full" if chunk_size == length else "partial")
+def test_fragmented_intervals_defer_indices_until_placement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zarr_indexing import chunk_resolution, iteration
+
+    data = np.arange(8192)
+    starts = np.arange(0, data.size, 4)[::-1]
+    view = LazyArray(data).with_parts((4096,)).oindex[Intervals(starts, starts + 2)]
+
+    def early_expansion(*args: Any) -> None:
+        raise AssertionError("expanded intervals during planning")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(chunk_resolution, "concat_ranges", early_expansion)
+        patch.setattr(iteration, "concat_ranges", early_expansion)
+        plan = iteration.plan_selection(view)
+
+    buf = np.full(2 * view.size, -1)
+    list(iter_filled([(plan, buf[::2])]))
+    np.testing.assert_array_equal(buf[::2], (starts[:, None] + np.arange(2)).ravel())
+    np.testing.assert_array_equal(buf[1::2], -1)

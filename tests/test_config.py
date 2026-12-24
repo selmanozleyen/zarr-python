@@ -52,7 +52,6 @@ def test_config_defaults_set() -> None:
         == [
             {
                 "default_zarr_format": 3,
-                "experimental_lazy_indexing": False,
                 "array": {
                     "order": "C",
                     "write_empty_chunks": False,
@@ -70,6 +69,7 @@ def test_config_defaults_set() -> None:
                     "path": "zarr.core.codec_pipeline.BatchedCodecPipeline",
                     "batch_size": 1,
                     "max_workers": None,
+                    "max_decompressed_nbytes": None,
                 },
                 "codecs": {
                     "blosc": "zarr.codecs.blosc.BloscCodec",
