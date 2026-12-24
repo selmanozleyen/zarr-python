@@ -161,6 +161,8 @@ selections from a single view so the iterators can share parts. For sparse
 iteration, `base = arr.lazy.with_parts(arr.chunks)` uses inner chunks. This
 can increase requests for dense reads.
 
+A data loader can use `Intervals` to read runs of nonzeros from two CSR
+arrays and rows of a dense array.
 Each writable destination must match its view's shape. Destinations may
 be disjoint regions of a larger batch. Assignment converts to their dtype.
 For separate memory maps of one file, use disjoint byte ranges. For
@@ -171,7 +173,13 @@ Pass a sequence even for one view, as in `gather([view])`. Use `view.result()` f
 plan executor. Gather cannot safely bypass their indexing behavior.
 
 ```python
-gather([arr.lazy[0:100], arr.lazy[50:150]], out=[batch_x, batch_y])
+from zarr_indexing import Intervals
+
+runs = Intervals(indptr[rows], indptr[rows + 1])
+gather(
+    [data.lazy.oindex[runs], indices.lazy.oindex[runs], X.lazy.oindex[Intervals(rows, rows + 1), :]],
+    out=[batch_data, batch_indices, batch_x],
+)
 ```
 
 Output elements must occupy distinct bytes within and between destinations.
@@ -184,7 +192,7 @@ workers. Fused pipelines also respect `codec_pipeline.max_workers`. This
 can reduce parallelism when the CPU limit is lower than the I/O limit.
 Each shard worker can issue multiple byte-range requests through
 `Store.get_ranges`, which has its own concurrency and coalescing settings.
-For unit-stride slices, the reader copies rectangular pieces from
+For unit-stride slices and runs, the reader copies rectangular pieces from
 each storage chunk. Other selections may materialize chunk-local indices.
 For consecutive sharding codecs, the built-in pipelines plan on the
 deepest independently readable chunk grid. They read the indexes of
