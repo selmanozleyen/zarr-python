@@ -10,7 +10,6 @@ on:
       - 'src/zarr/core/common.py'
       - 'tests/test_common.py'
       - 'tests/test_lazy*.py'
-      - 'src/zarr/core/_gather.py'
       - 'src/zarr/core/codec_pipeline.py'
       - 'src/zarr/codecs/sharding.py'
       - 'pyproject.toml'

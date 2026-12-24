@@ -33,14 +33,13 @@ from zarr.core.common import _cancel_and_drain, concurrent_iter, concurrent_map
 from zarr.core.config import config
 from zarr.core.decode_limit import bytes_codec_limits, with_decode_limit
 from zarr.errors import ZarrUserWarning
-from zarr.registry import get_pipeline_class, register_pipeline
+from zarr.registry import register_pipeline
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
     from typing import Self
 
     from zarr.abc.store import ByteGetter, ByteSetter
-    from zarr.codecs.sharding import ShardingCodec
     from zarr.core.array_spec import ArraySpec
     from zarr.core.buffer import Buffer, BufferPrototype, NDBuffer
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar, ZDType
@@ -616,21 +615,6 @@ class AsyncChunkTransform:
             bb_data = bb_result
 
         return bb_data
-
-
-def _sharding_codec(pipeline: CodecPipeline) -> ShardingCodec | None:
-    from zarr.codecs.sharding import ShardingCodec
-
-    if type(pipeline) is BatchedCodecPipeline or type(pipeline) is FusedCodecPipeline:
-        codec = pipeline.array_bytes_codec
-        # Inner pipelines follow the current configuration, even for an open array.
-        if (
-            type(codec) is ShardingCodec
-            and pipeline.supports_partial_decode
-            and get_pipeline_class() in (BatchedCodecPipeline, FusedCodecPipeline)
-        ):
-            return codec
-    return None
 
 
 @dataclass(frozen=True)
