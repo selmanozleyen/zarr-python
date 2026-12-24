@@ -14,6 +14,7 @@ from zarr.abc.codec import (
     ArrayBytesCodec,
     ArrayBytesCodecPartialDecodeMixin,
     ArrayBytesCodecPartialEncodeMixin,
+    BaseCodec,
     BytesBytesCodec,
     Codec,
     CodecPipeline,
@@ -25,7 +26,6 @@ from zarr.core.chunk_utils import (
     chunk_is_empty,
     decode_and_scatter_chunk,
     evolve_codecs,
-    fill_value_or_default,
     merge_and_encode_chunk,
     scatter_chunk,
 )
@@ -36,7 +36,7 @@ from zarr.errors import ZarrUserWarning
 from zarr.registry import register_pipeline
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
     from typing import Self
 
     from zarr.abc.store import ByteGetter, ByteSetter
@@ -321,62 +321,86 @@ async def _encode_and_write_as_completed(
         await _cancel_and_drain(chain(write_tasks, encode_futures))
 
 
-async def _async_read_fallback(
-    pipeline: CodecPipeline,
-    batch: list[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]],
+def _single_reader(
+    pipeline: BatchedCodecPipeline,
+) -> Callable[[ByteGetter, SelectorTuple, ArraySpec], Awaitable[NDBuffer | None]] | None:
+    """Avoid batch scheduling for a single chunk when the codecs allow it."""
+    from zarr.codecs.bytes import BytesCodec
+
+    if pipeline.supports_partial_decode:
+        codec = pipeline.array_bytes_codec
+        return codec._decode_partial_single if type(codec) is BytesCodec else None
+
+    # AsyncChunkTransform threads array-array metadata, but cannot honor a
+    # custom batch decoder or spec changes in the bytes stages.
+    for stage in pipeline:
+        if type(stage).decode is not BaseCodec.decode:
+            return None
+        if (
+            not isinstance(stage, ArrayArrayCodec)
+            and type(stage).resolve_metadata is not BaseCodec.resolve_metadata
+        ):
+            return None
+    transform = AsyncChunkTransform(codecs=tuple(pipeline))
+
+    async def read(
+        getter: ByteGetter, selection: SelectorTuple, spec: ArraySpec
+    ) -> NDBuffer | None:
+        buf = await getter.get(prototype=spec.prototype)
+        return None if buf is None else (await transform.decode_chunk(buf, spec))[selection]
+
+    return read
+
+
+async def _async_read(
+    pipeline: BatchedCodecPipeline | FusedCodecPipeline,
+    batch: Sequence[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]],
     out: NDBuffer,
     drop_axes: tuple[int, ...],
 ) -> tuple[GetResult, ...]:
-    """Async fallback read used when no fast-path is available.
-
-    Fetches every chunk's bytes via `concurrent_map` (sized by
-    `async.concurrency`), decodes the batch through `pipeline.decode`,
-    then scatters each decoded chunk into `out` at its `out_selection`.
-
-    Used by both `BatchedCodecPipeline.read_batch` (non-partial-decode
-    branch) and `FusedCodecPipeline.read` (when the store does not advertise
-    sync IO / sync transform is unavailable).
-    """
-
-    chunk_array_batch: list[NDBuffer | None]
-
-    if isinstance(pipeline, FusedCodecPipeline) and pipeline.sync_transform is not None:
-        chunk_array_batch = await _fetch_and_decode_as_completed(
-            [(byte_getter, chunk_spec) for byte_getter, chunk_spec, *_ in batch],
-            pipeline.sync_transform,
+    """Decode each requested block and scatter it once, including missing chunks."""
+    codec = pipeline.array_bytes_codec
+    read = (
+        _single_reader(pipeline)
+        if len(batch) == 1 and type(pipeline) is BatchedCodecPipeline
+        else None
+    )
+    blocks: Iterable[NDBuffer | None]
+    selected = True
+    if read is not None:
+        getter, spec, selection, _, _ = batch[0]
+        blocks = (await read(getter, selection, spec),)
+    elif isinstance(pipeline, BatchedCodecPipeline) and pipeline.supports_partial_decode:
+        blocks = await pipeline.decode_partial_batch(
+            [(g, sel, spec) for g, spec, sel, _, _ in batch]
         )
+    elif pipeline.supports_partial_decode and isinstance(codec, ArrayBytesCodecPartialDecodeMixin):
+        blocks = await codec.decode_partial([(g, sel, spec) for g, spec, sel, _, _ in batch])
     else:
-        chunk_bytes_batch = await concurrent_map(
-            [(byte_getter, array_spec.prototype) for byte_getter, array_spec, *_ in batch],
-            lambda byte_getter, prototype: byte_getter.get(prototype),
-            config.get("async.concurrency"),
-        )
-        chunk_array_batch = list(
-            await pipeline.decode(
-                [
-                    (chunk_bytes, chunk_spec)
-                    for chunk_bytes, (_, chunk_spec, *_) in zip(
-                        chunk_bytes_batch, batch, strict=False
-                    )
-                ],
+        selected = False
+        if isinstance(pipeline, FusedCodecPipeline) and pipeline.sync_transform is not None:
+            blocks = await _fetch_and_decode_as_completed(
+                [(getter, spec) for getter, spec, *_ in batch], pipeline.sync_transform
             )
-        )
-
-    results: list[GetResult] = []
-    for chunk_array, (_, chunk_spec, chunk_selection, out_selection, _) in zip(
-        chunk_array_batch, batch, strict=True
-    ):
-        selected = None if chunk_array is None else chunk_array[chunk_selection]
-        results.append(
-            scatter_chunk(
-                selected,
-                out,
-                chunk_spec=chunk_spec,
-                out_selection=out_selection,
-                drop_axes=drop_axes,
+        else:
+            buffers = await concurrent_map(
+                [(getter, spec.prototype) for getter, spec, *_ in batch],
+                lambda getter, prototype: getter.get(prototype),
+                config.get("async.concurrency"),
             )
+            blocks = await pipeline.decode(
+                [(buf, spec) for buf, (_, spec, *_) in zip(buffers, batch, strict=True)]
+            )
+    return tuple(
+        scatter_chunk(
+            block if selected or block is None else block[selection],
+            out,
+            chunk_spec=spec,
+            out_selection=dest,
+            drop_axes=drop_axes,
         )
-    return tuple(results)
+        for block, (_, spec, selection, dest, _) in zip(blocks, batch, strict=True)
+    )
 
 
 async def _async_write_fallback(
@@ -767,28 +791,7 @@ class BatchedCodecPipeline(CodecPipeline):
         out: NDBuffer,
         drop_axes: tuple[int, ...] = (),
     ) -> tuple[GetResult, ...]:
-        if self.supports_partial_decode:
-            results: list[GetResult] = []
-            batch_info_list = list(batch_info)
-            chunk_array_batch = await self.decode_partial_batch(
-                [
-                    (byte_getter, chunk_selection, chunk_spec)
-                    for byte_getter, chunk_spec, chunk_selection, *_ in batch_info_list
-                ]
-            )
-            for chunk_array, (_, chunk_spec, _, out_selection, _) in zip(
-                chunk_array_batch, batch_info_list, strict=False
-            ):
-                if chunk_array is not None:
-                    if drop_axes:
-                        chunk_array = chunk_array.squeeze(axis=drop_axes)
-                    out[out_selection] = chunk_array
-                    results.append(GetResult(status="present"))
-                else:
-                    out[out_selection] = fill_value_or_default(chunk_spec)
-                    results.append(GetResult(status="missing"))
-            return tuple(results)
-        return await _async_read_fallback(self, list(batch_info), out, drop_axes)
+        return await _async_read(self, list(batch_info), out, drop_axes)
 
     async def write_batch(
         self,
@@ -1309,35 +1312,7 @@ class FusedCodecPipeline(CodecPipeline):
                 self.read_sync, batch, out, drop_axes, max_workers=_resolve_max_workers()
             )
 
-        # Non-sync store (e.g. ZipStore): can't use the sync fast path. But if the
-        # array-bytes codec supports partial decoding (sharding), still route
-        # through the async partial-decode path — it fetches only the needed
-        # inner-chunk byte ranges (coalesced via get_ranges), matching
-        # BatchedCodecPipeline. Without this, the whole-shard _async_read_fallback
-        # below would over-read and diverge from the batched pipeline's IO.
-        codec = self.array_bytes_codec
-        if self.supports_partial_decode and isinstance(codec, ArrayBytesCodecPartialDecodeMixin):
-            chunk_array_batch = await codec.decode_partial(
-                [
-                    (byte_getter, chunk_selection, chunk_spec)
-                    for byte_getter, chunk_spec, chunk_selection, *_ in batch
-                ]
-            )
-            results: list[GetResult] = []
-            for chunk_array, (_, chunk_spec, _, out_selection, _) in zip(
-                chunk_array_batch, batch, strict=False
-            ):
-                if chunk_array is not None:
-                    if drop_axes:
-                        chunk_array = chunk_array.squeeze(axis=drop_axes)
-                    out[out_selection] = chunk_array
-                    results.append(GetResult(status="present"))
-                else:
-                    out[out_selection] = fill_value_or_default(chunk_spec)
-                    results.append(GetResult(status="missing"))
-            return tuple(results)
-
-        return await _async_read_fallback(self, batch, out, drop_axes)
+        return await _async_read(self, batch, out, drop_axes)
 
     async def write(
         self,
