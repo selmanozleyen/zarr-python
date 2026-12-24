@@ -112,6 +112,9 @@ def _chunk_jobs(
         and transform == IndexTransform.identity(transform.domain)
     ):
         sharding = None
+    parents: tuple[ShardingCodec, ...] = ()
+    if sharding is not None:
+        sharding, parents = sharding._leaf_grid()
     if sharding is None:
         chunk_sizes = grid.chunk_shape if grid.is_regular else grid.chunk_sizes
     else:
@@ -142,7 +145,7 @@ def _chunk_jobs(
                 if sharding._can_decode_whole_chunks
                 else {c: _bounding_box(targets) for c, targets in groups.items()}
             )
-            read = sharding._chunk_reader(getter, spec, set(groups), crops)
+            read = sharding._chunk_reader(getter, spec, set(groups), crops, parents)
 
             async def inner_job(batch: tuple[tuple[int, ...], ...]) -> None:
                 blocks = await read(batch)

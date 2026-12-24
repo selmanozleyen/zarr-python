@@ -25,6 +25,7 @@ from zarr.testing.strategies import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Literal
 
     from zarr.types import AnyArray
 
@@ -330,7 +331,7 @@ def test_sharded_reads_keep_pipeline_codec_semantics(
 
 
 @pytest.mark.parametrize("pipeline", ["BatchedCodecPipeline", "FusedCodecPipeline"])
-def test_nested_shard_reads_bounding_region(pipeline: str) -> None:
+def test_nested_shard_skips_unselected_leaves(pipeline: str) -> None:
     from zarr_indexing import Intervals
 
     from zarr.codecs import BytesCodec, ShardingCodec, ZstdCodec
@@ -457,3 +458,68 @@ async def test_custom_shard_decodes_share_worker_budget(nested: bool) -> None:
             )
         assert_array_equal(await a.async_array.lazy.result(), data)
     assert peak == 2
+
+
+@pytest.mark.parametrize("pipeline", ["BatchedCodecPipeline", "FusedCodecPipeline"])
+async def test_nested_shard_skips_corrupt_gap(pipeline: str) -> None:
+    from zarr_indexing import Intervals
+
+    from zarr.codecs import BytesCodec, Crc32cCodec, ShardingCodec
+
+    inner = ShardingCodec(chunk_shape=(1,), codecs=[BytesCodec(), Crc32cCodec()])
+    middle = ShardingCodec(chunk_shape=(4,), codecs=[inner], index_location="start")
+    store: dict[str, Any] = {}
+    with zarr.config.set({"codec_pipeline.path": f"zarr.core.codec_pipeline.{pipeline}"}):
+        data = np.arange(1, 17, dtype="u1")
+        a = zarr.create_array(
+            store, data=data, chunks=(8,), shards=(16,), serializer=middle, compressors=None
+        )
+        # The middle index precedes its two children. Each leaf has a one-byte
+        # payload and four checksum bytes. Damage the second leaf.
+        store["c/0"].as_numpy_array()[middle._shard_index_size((2,)) + 5] ^= 255
+        runs = Intervals([3, 0, 3], [4, 1, 4])
+        assert_array_equal(await a.async_array.lazy.oindex[runs].result(), [4, 1, 4])
+        with pytest.raises(ValueError, match="checksum"):
+            await a.async_array.lazy[1:2].result()
+
+
+@pytest.mark.parametrize("location", ["start", "end"])
+def test_nested_shard_ranges(
+    monkeypatch: pytest.MonkeyPatch, location: Literal["start", "end"]
+) -> None:
+    from zarr_indexing import Intervals
+
+    from zarr.codecs import BytesCodec, ShardingCodec
+
+    leaf = ShardingCodec(chunk_shape=(1,), codecs=[BytesCodec()], index_location=location)
+    middle = ShardingCodec(chunk_shape=(4,), codecs=[leaf])
+    data = np.arange(1, 17, dtype="i4")
+    a = zarr.create_array(
+        {},
+        data=data,
+        chunks=(8,),
+        shards=(16,),
+        serializer=middle,
+        compressors=None,
+        config={"sharding_coalesce_max_gap_bytes": 0},
+    )
+    sizes = []
+    get = a.store.get
+
+    async def record(*args: Any, **kwargs: Any) -> Any:
+        buf = await get(*args, **kwargs)
+        assert buf is not None
+        sizes.append(len(buf))
+        return buf
+
+    monkeypatch.setattr(a.store, "get", record)
+    runs = Intervals([0, 3, 7, 0], [1, 4, 8, 1])
+    assert_array_equal(a.lazy.oindex[runs].result(), [1, 4, 8, 1])
+    # One outer index, one middle index, two inner indexes and three leaf payloads.
+    assert (
+        sum(sizes)
+        == 2 * middle._shard_index_size((2,)) + 2 * leaf._shard_index_size((4,)) + 3 * data.itemsize
+    )
+    sizes.clear()
+    assert_array_equal(a.lazy[:].result(), data)
+    assert len(sizes) == 1
