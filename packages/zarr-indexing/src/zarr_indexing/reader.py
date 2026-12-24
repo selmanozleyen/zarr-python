@@ -398,7 +398,8 @@ def _lower_orthogonal(array: Any, transform: IndexTransform) -> Any:
             axis_input_dims.append(axis)
         else:
             axis_input_dims.append(m.input_dimension)
-    result = result[tuple(selection)]
+    # Keep zero-dimensional arrays so assignment retains the source dtype.
+    result = result[(*selection, ...)]
     return _restore_domain_axis_order(result, axis_input_dims, transform.domain.shape)
 
 

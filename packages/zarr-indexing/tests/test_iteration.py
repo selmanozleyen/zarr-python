@@ -808,6 +808,14 @@ def test_read_general_projection_with_shifted_origin() -> None:
     np.testing.assert_array_equal(out, data[[9, 1, 10, 0]])
 
 
+def test_scalar_placement_preserves_string_dtype() -> None:
+    data = np.array(["abc"], dtype=np.dtypes.StringDType())
+    view = LazyArray.from_numpy(data)[0]
+    out = np.empty((), dtype="V3")
+    list(iter_filled([(view, out)]))
+    assert out.tobytes() == b"abc"
+
+
 def test_chunk_read_preserves_scalar_object() -> None:
     from zarr_indexing import IndexTransform, plan_chunks
 
