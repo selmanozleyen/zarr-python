@@ -742,3 +742,11 @@ def test_select_together_with_a_dimension_no_view_has_raises() -> None:
     """A misspelled name would otherwise select nothing and return whole views."""
     with pytest.raises(ValueError, match=r"no view has the dimensions \['why'\]"):
         select_together({"a": _named(np.arange(6), "y")}, {"why": 0})
+
+
+def test_scalar_placement_preserves_string_dtype() -> None:
+    data = np.array(["abc"], dtype=np.dtypes.StringDType())
+    view = LazyArray.from_numpy(data)[0]
+    out = np.empty((), dtype="V3")
+    list(iter_filled([(view, out)]))
+    assert out.tobytes() == b"abc"
