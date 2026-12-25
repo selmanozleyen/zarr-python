@@ -2620,3 +2620,12 @@ def test_dask_is_only_required_for_tokenization(monkeypatch: pytest.MonkeyPatch)
     np.testing.assert_array_equal(view.result(), data[1:])
     with pytest.raises(ModuleNotFoundError):
         view.__dask_tokenize__()
+
+
+@pytest.mark.skipif(np.iinfo(np.intp).bits < 64, reason="requires 64-bit coordinates")
+def test_varying_dimension_oversized_trailing_edge() -> None:
+    start = 2**53
+    grid = VaryingDimension([start - 2, 3, 5, 2**63 - start - 6], extent=start + 6)
+    indices = np.arange(start, start + 3, dtype=np.intp)
+    expected = [grid.index_to_chunk(int(i)) for i in indices]
+    np.testing.assert_array_equal(grid.indices_to_chunks(indices), expected)
