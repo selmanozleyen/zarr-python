@@ -126,14 +126,9 @@ class AsyncLazyArray:
 
     async def result(self) -> npt.NDArray[Any]:
         """Read this selection on the calling event loop."""
-        import numpy as np
+        from zarr.experimental._gather import gather_async
 
-        from zarr.core._gather import _read_view
-
-        array = _source_array(self._view.array).async_array
-        out = np.empty(self.shape, dtype=self.dtype)
-        await _read_view(array, self._view, out)
-        return out
+        return (await gather_async([self]))[0]
 
 
 @cache
@@ -145,7 +140,7 @@ def _zarr_reader() -> PlanReader:
 
 def _read_plan_into(source: object, plan: ChunkPlan, out: npt.NDArray[Any]) -> None:
     """Run a single plan directly on its source pipeline."""
-    from zarr.core._gather import _read_view
+    from zarr.core._gather import _read_views
 
     array = _source_array(source).async_array
-    sync(_read_view(array, plan, out))
+    sync(_read_views([(array, plan, out)]))
