@@ -81,6 +81,7 @@ from zarr_indexing.output_map import (
 from zarr_indexing.reader import (
     BasicReader,
     NumPyReader,
+    PlanReader,
     ReadContext,
     Reader,
     UnitStepReader,
@@ -123,6 +124,7 @@ __all__ = [
     "OutputIndexMap",
     "OutputIndexMapJSON",
     "Partition",
+    "PlanReader",
     "ReadContext",
     "Reader",
     "Selection",

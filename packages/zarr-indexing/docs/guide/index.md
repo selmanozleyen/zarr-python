@@ -474,10 +474,11 @@ each bundles a sub-view of the request (`.view`), that chunk's projection
 Within one `Partition`, the frames divide: `Partition.view.transform` is a
 different, global transform — it maps the part view directly into the raw
 wrapped source — while only `Partition.projection.chunk_transform` uses
-zero-origin chunk-local coordinates. Parent assembly passes both frames to
-the reader. Independently scheduled `part.view.result()` calls plan against the
-same source grid and supply both frames too. Their result placement is relative
-to the part view being read. A partition view can be indexed or repartitioned
+zero-origin chunk-local coordinates. The per-part path passes both frames to
+`read_into`. An optional plan reader receives the entire lazy plan
+and can schedule physical reads. Independently scheduled
+`part.view.result()` calls use the same source grid. Result placement is
+relative to the part view being read. A partition view can be indexed or repartitioned
 like any other view; its base shape remains the full source shape.
 
 | Projection field | What its output coordinates mean |

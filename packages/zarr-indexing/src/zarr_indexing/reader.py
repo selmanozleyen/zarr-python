@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol, final
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from zarr_indexing.chunk_resolution import ChunkPlan
 
 import numpy as np
 
@@ -21,6 +23,7 @@ from zarr_indexing.transform import (
 __all__ = [
     "BasicReader",
     "NumPyReader",
+    "PlanReader",
     "ReadContext",
     "Reader",
     "UnitStepReader",
@@ -114,6 +117,20 @@ class Reader(Protocol):
         ...
 
 
+def _read_block(source: Any, key: tuple[slice, ...]) -> Any:
+    if not key and isinstance(source, np.ndarray):
+        # Keep a zero-dimensional array, including per-field masks.
+        return source[...]
+    value = source[key]
+    if not key and hasattr(source, "dtype") and not np.ma.isMaskedArray(value):
+        # Scalar indexing can return a Python object. Inferring a dtype
+        # can trim trailing NULs or expand a sequence into another axis.
+        block = np.empty((), dtype=source.dtype)
+        block[()] = value
+        return block
+    return np.asanyarray(value)
+
+
 class BasicReader:
     """Reader for system-memory sources exposing basic integer/slice indexing.
 
@@ -144,7 +161,7 @@ class BasicReader:
         """Read one transform through a positive-slice slab and residual lowering."""
         transform = context.transform
         key, residual = _decompose_basic(transform)
-        block = np.asanyarray(source[key])
+        block = _read_block(source, key)
         out[...] = _lower(block, residual)
 
 
@@ -173,7 +190,7 @@ class NumPyReader:
         """Read one transform through a narrowed slab into `out`."""
         transform = context.transform
         key, residual = _decompose_basic(transform)
-        block = np.asanyarray(source[key])
+        block = _read_block(source, key)
         out[...] = _lower(block, residual)
 
 
@@ -216,13 +233,39 @@ class UnitStepReader:
         """Read one transform through an ascending unit-step slab into `out`."""
         transform = context.transform
         key, residual = _decompose_unit_step(transform)
-        block = np.asanyarray(source[key])
+        block = _read_block(source, key)
         out[...] = _lower(block, residual)
 
 
 basic_reader: Final = BasicReader()
 numpy_reader: Final = NumPyReader()
 unit_step_reader: Final = UnitStepReader()
+
+
+@final
+@dataclass(frozen=True, slots=True, eq=False)
+class PlanReader:
+    """Read an entire nonempty selection in one synchronous call.
+
+    Fill every element of the zero-based output before returning None, or raise.
+    The plan retains the selection's domain. Derived views can call the reader
+    concurrently. Explicit parts and wrappers delegate to `part_reader` with
+    their original projections. Both operations must return identical values.
+    Supply a matching part reader for sources without basic slicing.
+    """
+
+    read_plan_into: Callable[[Any, ChunkPlan, np.ndarray[Any, Any]], None]
+    part_reader: Reader = basic_reader
+
+    def __post_init__(self) -> None:
+        if not callable(self.read_plan_into):
+            raise TypeError("read_plan_into must be callable")
+        if not callable(getattr(self.part_reader, "read_into", None)):
+            raise TypeError("part_reader.read_into must be callable")
+
+    def read_into(self, source: Any, context: ReadContext, out: Any, /) -> None:
+        """Use the per-part reader when given an individual projection."""
+        return self.part_reader.read_into(source, context, out)
 
 
 def _take(array: Any, indices: np.ndarray[Any, np.dtype[np.intp]], axis: int) -> Any:

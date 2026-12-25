@@ -23,6 +23,7 @@ import zarr_indexing.lazy_array as lazy_array_module
 from zarr_indexing import (
     ArrayMap,
     ChunkGrid,
+    ChunkPlan,
     ChunkProjection,
     ConstantMap,
     DimensionMap,
@@ -32,6 +33,7 @@ from zarr_indexing import (
     IndexDomain,
     IndexTransform,
     LazyArray,
+    PlanReader,
     ReadContext,
     VaryingDimension,
     dimension_grids_from_chunks,
@@ -2620,3 +2622,81 @@ def test_dask_is_only_required_for_tokenization(monkeypatch: pytest.MonkeyPatch)
     np.testing.assert_array_equal(view.result(), data[1:])
     with pytest.raises(ModuleNotFoundError):
         view.__dask_tokenize__()
+
+
+def test_plan_reader_respects_readers_prepared_parts_and_empty_views() -> None:
+    plans: list[ChunkPlan] = []
+
+    def execute(source: Any, plan: ChunkPlan, out: Any) -> None:
+        plans.append(plan)
+        basic_reader.read_into(source, ReadContext(plan.transform), out)
+
+    reader = RecordingReader()
+    data = np.arange(12)
+    base = LazyArray(data).with_reader(PlanReader(execute, reader))
+    view = base.with_dim_names(["x"]).with_parts((4,))[1:10]
+    assert view.reader is base.reader
+    assert view[:0].result().size == 0
+    parts = tuple(view.parts())
+    assert all(p.view.reader is base.reader for p in parts)
+    assert not plans
+    np.testing.assert_array_equal(np.asarray(view), data[1:10])
+    assert len(plans) == 1
+    assert plans[0].transform is view.transform
+    assert len(plans[0].partition()) == 3
+    assert not reader.calls
+    np.testing.assert_array_equal(view.result(parts=parts), data[1:10])
+    assert len(reader.calls) == 3
+    assert all(c.projection is p.projection for c, p in zip(reader.contexts, parts, strict=True))
+    wrapped = view.with_reader(reader)
+    assert wrapped.reader is reader
+    np.testing.assert_array_equal(wrapped.result(), data[1:10])
+    assert len(reader.calls) == 6
+    assert len(plans) == 1
+
+
+def test_plan_reader_checks_prepared_part_returns() -> None:
+    def unused(source: Any, plan: ChunkPlan, out: Any) -> None:
+        raise AssertionError
+
+    view = LazyArray(reference()).with_reader(PlanReader(unused, ReturningReader()))
+    with pytest.raises(TypeError, match="must return None"):
+        view.result(parts=tuple(view.parts()))
+
+
+def test_plan_reader_rejects_replacement_output() -> None:
+    def bad_executor(source: Any, plan: ChunkPlan, out: Any) -> Any:
+        return out
+
+    with pytest.raises(TypeError, match="read_plan_into must return None"):
+        LazyArray(np.arange(6)).with_reader(PlanReader(bad_executor)).result()
+
+
+def test_forwarding_wrapper_observes_each_projection() -> None:
+    data = np.arange(12)
+    calls: list[ReadContext] = []
+
+    def execute(source: Any, plan: ChunkPlan, out: Any) -> None:
+        basic_reader.read_into(source, ReadContext(plan.transform), out)
+
+    class Wrapper:
+        def __init__(self, inner: Reader) -> None:
+            self.inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+        def read_into(self, source: Any, context: ReadContext, out: Any, /) -> None:
+            calls.append(context)
+            self.inner.read_into(source, context, out)
+
+    view = LazyArray(data).with_parts((4,)).with_reader(Wrapper(PlanReader(execute)))
+    indices = [11, 0, 9, 4, 0]
+    selected = view.oindex[indices]
+    np.testing.assert_array_equal(selected.result(), data[indices])
+    assert len(calls) == 3
+    calls.clear()
+    parts = tuple(reversed(tuple(selected.parts())))
+    np.testing.assert_array_equal(selected.result(parts=parts), data[indices])
+    assert len(calls) == len(parts)
+    assert all(c.projection is p.projection for c, p in zip(calls, parts, strict=True))

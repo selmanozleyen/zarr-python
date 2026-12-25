@@ -9,13 +9,14 @@ import tracemalloc
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from zarr_indexing import LazyArray, ReadContext, basic_reader, iteration
+from zarr_indexing import ChunkPlan, LazyArray, PlanReader, ReadContext, basic_reader, iteration
 from zarr_indexing.iteration import (
     iter_by_chunk,
     iter_filled,
@@ -793,6 +794,31 @@ def test_first_chunk_read_streams_axes(
     assert visited == 2
 
 
+@pytest.mark.parametrize("steps", [(2, 3), (-2, 3), (2, -3), (-1, -2)])
+def test_chunk_reads_use_slices_for_ordered_axes(steps: tuple[int, int]) -> None:
+    from zarr_indexing import IndexTransform, dimension_grids_from_chunks, plan_chunks
+
+    data = np.arange(13 * 3 * 17).reshape(13, 3, 17)
+    key = (slice(None, None, steps[0]), 2, slice(None, None, steps[1]))
+    expected = data[key]
+    transform = IndexTransform.from_shape(data.shape)[key].translate_domain_by((-5, 9))
+    chunks = (5, 2, 7)
+    grids = dimension_grids_from_chunks(chunks, data.shape)
+    partition = plan_chunks(transform, grids).partition()
+    out = np.full_like(expected, -1)
+
+    # Ordered axes need no per-chunk transform decomposition.
+    with patch.object(iteration, "_decompose_unit_step", side_effect=AssertionError):
+        reads = list(iteration.iter_chunk_reads(partition))
+    for read in reads:
+        assert all(s.step in (None, 1) for s in read.crop)
+        region = tuple(
+            slice(i * n, (i + 1) * n) for i, n in zip(read.chunk_coords, chunks, strict=True)
+        )
+        read.place(data[region][read.crop], out)
+    np.testing.assert_array_equal(out, expected)
+
+
 def test_read_general_projection_with_shifted_origin() -> None:
     from zarr_indexing import IndexTransform, dimension_grids_from_chunks, plan_chunks
 
@@ -814,6 +840,25 @@ def test_scalar_placement_preserves_string_dtype() -> None:
     out = np.empty((), dtype="V3")
     list(iter_filled([(view, out)]))
     assert out.tobytes() == b"abc"
+
+
+def test_chunks_are_shared_only_with_the_same_plan_reader() -> None:
+    calls: list[ChunkPlan] = []
+
+    def execute(source: Any, plan: ChunkPlan, out: Any) -> None:
+        calls.append(plan)
+        basic_reader.read_into(source, ReadContext(plan.transform), out)
+
+    def other(source: Any, plan: ChunkPlan, out: Any) -> None:
+        execute(source, plan, out)
+
+    view = LazyArray(ARRAY).with_parts(ARRAY.shape)
+    first = view.with_reader(PlanReader(execute))
+    second = view.with_reader(PlanReader(other))
+    results = list(iter_values([first[:3], first[1:4], second[2:5]]))
+    assert len(calls) == 2
+    for i, result in enumerate(results):
+        np.testing.assert_array_equal(result, ARRAY[i : i + 3])
 
 
 def test_chunk_read_preserves_scalar_object() -> None:

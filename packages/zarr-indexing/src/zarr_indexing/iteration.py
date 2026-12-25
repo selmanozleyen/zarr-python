@@ -173,7 +173,8 @@ def _box_drops(partition: GridPartition) -> tuple[int, ...] | None:
             if j in dims or j == len(shape) or shape[j] != 1:
                 drop.append(i)
                 continue
-        elif axis.stride != 1:
+        elif axis.stride == 0:
+            # A broadcast dimension repeats one value across the output.
             return None
         if axis.input_dimension is not None and axis.input_dimension != j:
             return None
@@ -205,7 +206,14 @@ def _axis_groups(axis: StridedSet | IndexedSet) -> Iterator[_AxisGroup]:
         lo = int(axis.local_start[row])
         size = int(axis.extent[row])
         pos = int(axis.origin[row])
-        yield int(coord), slice(lo, lo + size), ((slice(0, size), slice(pos, pos + size)),)
+        if axis.stride in (0, 1):
+            yield int(coord), slice(lo, lo + size), ((slice(0, size), slice(pos, pos + size)),)
+            continue
+        # Read a contiguous crop, then apply the stride in memory.
+        step = axis.stride
+        last = lo + (size - 1) * step
+        crop = slice(min(lo, last), max(lo, last) + 1)
+        yield int(coord), crop, ((slice(None, None, step), slice(pos, pos + size)),)
 
 
 def _axis_product(axes: Sequence[StridedSet | IndexedSet]) -> Iterator[tuple[_AxisGroup, ...]]:
