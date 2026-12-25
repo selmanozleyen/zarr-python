@@ -5,7 +5,8 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from itertools import batched, chain, pairwise
+from functools import partial
+from itertools import batched, chain, islice, pairwise
 from typing import TYPE_CHECKING, Any
 from warnings import warn
 
@@ -29,7 +30,7 @@ from zarr.core.chunk_utils import (
     merge_and_encode_chunk,
     scatter_chunk,
 )
-from zarr.core.common import concurrent_iter, concurrent_map
+from zarr.core.common import concurrent_foreach, concurrent_iter, concurrent_map
 from zarr.core.config import config
 from zarr.core.decode_limit import bytes_codec_limits, with_decode_limit
 from zarr.errors import ZarrUserWarning
@@ -338,15 +339,54 @@ async def _encode_and_write_as_completed(
         await _cancel_and_drain(chain(write_tasks, encode_futures))
 
 
-def _single_reader(
-    pipeline: BatchedCodecPipeline,
-) -> Callable[[ByteGetter, SelectorTuple, ArraySpec], Awaitable[NDBuffer | None]] | None:
+def _can_decode_whole_chunks(codecs: Iterable[Codec]) -> bool:
+    """Only bypass pipeline dispatch for built-ins with equivalent decoding methods."""
+    from zarr.codecs import BloscCodec, BytesCodec, Crc32cCodec, GzipCodec, ZstdCodec
+
+    return all(
+        type(c) in (BytesCodec, BloscCodec, ZstdCodec, GzipCodec, Crc32cCodec)
+        and type(c).decode is BaseCodec.decode
+        for c in codecs
+    )
+
+
+def _batch_jobs(
+    chunks: Iterable[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]],
+    out: NDBuffer,
+    drop_axes: tuple[int, ...],
+    read: _ReadBlock,
+    results: list[GetResult],
+) -> Iterator[_ReadJob]:
+    def place(i: int, spec: ArraySpec, dest: SelectorTuple, block: NDBuffer | None) -> None:
+        results[i] = scatter_chunk(
+            block, out, chunk_spec=spec, out_selection=dest, drop_axes=drop_axes
+        )
+
+    for i, (getter, spec, selection, dest, _) in enumerate(chunks):
+        # Reserve the slot before dispatch so completion order is irrelevant.
+        results.append(GetResult(status="missing"))
+        yield _read_job(read, getter, selection, spec, partial(place, i, spec, dest))
+
+
+type _ReadJob = Callable[[], Awaitable[None]]
+type _ReadBlock = Callable[[ByteGetter, SelectorTuple, ArraySpec], Awaitable[NDBuffer | None]]
+
+
+def _single_reader(pipeline: CodecPipeline) -> _ReadBlock | None:
     """Avoid batch scheduling for a single chunk when the codecs allow it."""
     from zarr.codecs.bytes import BytesCodec
+    from zarr.codecs.sharding import ShardingCodec
 
+    if type(pipeline) is FusedCodecPipeline:
+        if not _can_decode_whole_chunks(pipeline):
+            return None
+    elif type(pipeline) is not BatchedCodecPipeline:
+        return None
     if pipeline.supports_partial_decode:
         codec = pipeline.array_bytes_codec
-        return codec._decode_partial_single if type(codec) is BytesCodec else None
+        if type(codec) is BytesCodec or type(codec) is ShardingCodec:
+            return codec._decode_partial_single
+        return None
 
     # AsyncChunkTransform threads array-array metadata, but cannot honor a
     # custom batch decoder or spec changes in the bytes stages.
@@ -367,6 +407,47 @@ def _single_reader(
         return None if buf is None else (await transform.decode_chunk(buf, spec))[selection]
 
     return read
+
+
+async def _read_many(jobs: Iterator[_ReadJob], limit: int) -> None:
+    """Pull work as workers finish. Avoid idle workers for short reads."""
+    initial = list(islice(jobs, limit))
+    if not initial:
+        return
+    if len(initial) == 1 and limit > 1:
+        # The iterator is exhausted. This task can run the only job itself.
+        await initial[0]()
+        return
+    workers = len(initial)
+    pending = chain(iter(initial), jobs)
+    del initial  # Release the first shard readers as soon as the pool consumes them.
+
+    completed = 0
+
+    async def run(job: _ReadJob) -> None:
+        nonlocal completed
+        await job()
+        # In-memory raw reads can finish without ever suspending.
+        completed += 1
+        if completed % 128 == 0:
+            await asyncio.sleep(0)
+
+    await concurrent_foreach(((job,) for job in pending), run, workers)
+
+
+def _read_job(
+    read: _ReadBlock,
+    getter: ByteGetter,
+    selection: SelectorTuple,
+    spec: ArraySpec,
+    place: Callable[[NDBuffer | None], None],
+) -> _ReadJob:
+    """Read a region once. The caller knows where its one or more pieces belong."""
+
+    async def run() -> None:
+        place(await read(getter, selection, spec))
+
+    return run
 
 
 async def _async_read(
@@ -860,6 +941,16 @@ class BatchedCodecPipeline(CodecPipeline):
         out: NDBuffer,
         drop_axes: tuple[int, ...] = (),
     ) -> tuple[GetResult, ...]:
+        # A custom read_batch or a larger mini-batch can require joint dispatch.
+        limit = config.get("async.concurrency")
+        if type(self) is BatchedCodecPipeline and self.batch_size == 1 and limit:
+            read = _single_reader(self)
+            if read is not None:
+                statuses: list[GetResult] = []
+                jobs = _batch_jobs(batch_info, out, drop_axes, read, statuses)
+                await _read_many(jobs, limit)
+                return tuple(statuses)
+
         batch_results = await concurrent_map(
             [
                 (single_batch_info, out, drop_axes)
