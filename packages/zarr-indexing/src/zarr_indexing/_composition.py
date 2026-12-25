@@ -27,6 +27,7 @@ import numpy as np
 
 from zarr_indexing._affine import checked_affine
 from zarr_indexing.errors import BoundsCheckError
+from zarr_indexing.intervals import index_extremes, index_values
 from zarr_indexing.output_map import (
     ArrayMap,
     ConstantMap,
@@ -120,8 +121,7 @@ def _output_bounds(outer: IndexTransform, output_map: OutputIndexMap) -> tuple[i
         last = output_map.offset + output_map.stride * (input_hi - 1)
         return min(first, last), max(first, last)
 
-    index_lo = int(output_map.index_array.min())
-    index_hi = int(output_map.index_array.max())
+    index_lo, index_hi = index_extremes(output_map)
     first = output_map.offset + output_map.stride * index_lo
     last = output_map.offset + output_map.stride * index_hi
     return min(first, last), max(first, last)
@@ -164,11 +164,9 @@ def _compose_dimension(outer: IndexTransform, inner_map: DimensionMap) -> Output
 
     # outer_map: ArrayMap (OutputIndexMap = ConstantMap | DimensionMap | ArrayMap)
     # Affine post-composition leaves the index array (and hence its full
-    # input rank and dependency axes) untouched.
-    return ArrayMap(
-        index_array=outer_map.index_array,
-        offset=offset_i + stride_i * outer_map.offset,
-        stride=stride_i * outer_map.stride,
+    # input rank and dependency axes) untouched; a subclass keeps its storage.
+    return outer_map._with_affine(  # pyright: ignore[reportPrivateUsage]
+        offset_i + stride_i * outer_map.offset, stride_i * outer_map.stride
     )
 
 
@@ -223,24 +221,23 @@ def _compose_array(
     range, and the inner array is addressed positionally from the *inner*
     domain's origin.
     """
-    arr_i = inner_map.index_array
     if any(extent == 0 for extent in outer.domain.shape):
         # The empty map is singleton on every non-empty axis: it varies over no
         # axis at all, and the emptiness lives in the domain emitted alongside.
         empty_shape = tuple(0 if extent == 0 else 1 for extent in outer.domain.shape)
         return ArrayMap(
-            index_array=np.empty(empty_shape, dtype=arr_i.dtype),
+            index_array=np.empty(empty_shape, dtype=np.intp),
             offset=inner_map.offset,
             stride=inner_map.stride,
         )
 
     positions = tuple(
         0 if size == 1 else _positions_for_axis(outer, outer_map, origin)
-        for outer_map, origin, size in zip(outer.output, inner_origin, arr_i.shape, strict=True)
+        for outer_map, origin, size in zip(outer.output, inner_origin, inner_map.shape, strict=True)
     )
     # A gather narrowed to one coordinate — scalar or all-singleton — is the
     # ConstantMap it equals; `array_map_or_constant` normalizes both.
-    gathered = np.asarray(arr_i[positions])
+    gathered = index_values(inner_map, positions)
     if gathered.ndim == 0:
         return ConstantMap(offset=checked_affine(inner_map.offset, inner_map.stride, int(gathered)))
     return array_map_or_constant(gathered, offset=inner_map.offset, stride=inner_map.stride)
