@@ -451,7 +451,7 @@ def test_sharded_reads_keep_pipeline_codec_semantics(
 
 
 @pytest.mark.parametrize("pipeline", ["BatchedCodecPipeline", "FusedCodecPipeline"])
-def test_nested_shard_skips_unselected_leaves(pipeline: str) -> None:
+def test_nested_shard_skips_unselected_leaves(run_selector: Any, pipeline: str) -> None:
     from zarr.codecs import BytesCodec, ShardingCodec, ZstdCodec
 
     inner = ShardingCodec(chunk_shape=(1,), codecs=[BytesCodec(), ZstdCodec()])
@@ -469,7 +469,7 @@ def test_nested_shard_skips_unselected_leaves(pipeline: str) -> None:
         store["c/0"].as_numpy_array()[0] ^= 255
         assert_array_equal(a[2:3], [3])
         assert_array_equal(a.lazy[2:3].result(), [3])
-        runs = np.array([7, 2])
+        runs = run_selector([7, 2], [8, 3])
         assert_array_equal(a.lazy.oindex[runs].result(), [8, 3])
 
 
@@ -595,7 +595,7 @@ async def test_custom_shard_decodes_share_worker_budget(nested: bool) -> None:
 
 
 @pytest.mark.parametrize("pipeline", ["BatchedCodecPipeline", "FusedCodecPipeline"])
-async def test_nested_shard_skips_corrupt_gap(pipeline: str) -> None:
+async def test_nested_shard_skips_corrupt_gap(run_selector: Any, pipeline: str) -> None:
     from zarr.codecs import BytesCodec, Crc32cCodec, ShardingCodec
 
     inner = ShardingCodec(chunk_shape=(1,), codecs=[BytesCodec(), Crc32cCodec()])
@@ -609,7 +609,7 @@ async def test_nested_shard_skips_corrupt_gap(pipeline: str) -> None:
         # The middle index precedes its two children. Each leaf has a one-byte
         # payload and four checksum bytes. Damage the second leaf.
         store["c/0"].as_numpy_array()[middle._shard_index_size((2,)) + 5] ^= 255
-        runs = np.array([3, 0, 3])
+        runs = run_selector([3, 0, 3], [4, 1, 4])
         assert_array_equal(a.oindex[np.array([3, 0, 3])], [4, 1, 4])
         assert_array_equal(await a.async_array.lazy.oindex[runs].result(), [4, 1, 4])
         with pytest.raises(ValueError, match="checksum"):
@@ -620,7 +620,7 @@ async def test_nested_shard_skips_corrupt_gap(pipeline: str) -> None:
 
 @pytest.mark.parametrize("location", ["start", "end"])
 def test_nested_shard_ranges(
-    monkeypatch: pytest.MonkeyPatch, location: Literal["start", "end"]
+    run_selector: Any, monkeypatch: pytest.MonkeyPatch, location: Literal["start", "end"]
 ) -> None:
     from zarr.codecs import BytesCodec, ShardingCodec
 
@@ -646,7 +646,7 @@ def test_nested_shard_ranges(
         return buf
 
     monkeypatch.setattr(a.store, "get", record)
-    runs = np.array([0, 3, 7, 0])
+    runs = run_selector([0, 3, 7, 0], [1, 4, 8, 1])
     assert_array_equal(a.lazy.oindex[runs].result(), [1, 4, 8, 1])
     # Load the outer index and one complete parent, even with zero gap.
     parent_bytes = (

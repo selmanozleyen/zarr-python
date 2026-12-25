@@ -634,10 +634,12 @@ def _decompose(
             )
             if coordinates.size == 0:
                 key.append(slice(0, 0, 1))
-                local_index = coordinates
+                origin = 0
             else:
                 origin = int(coordinates.min())
                 key.append(slice(origin, int(coordinates.max()) + 1, 1))
-                local_index = checked_affine(-origin, 1, coordinates)
-            residual.append(ArrayMap(index_array=local_index))
+            # Rebase the map without copying its immutable index array for every crop.
+            residual.append(
+                output_map._with_affine(output_map.offset - origin, output_map.stride)  # pyright: ignore[reportPrivateUsage]
+            )
     return tuple(key), IndexTransform(domain=transform.domain, output=tuple(residual))
