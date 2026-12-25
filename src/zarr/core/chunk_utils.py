@@ -85,12 +85,19 @@ def chunk_is_empty(chunk_array: NDBuffer, chunk_spec: ArraySpec) -> bool:
     )
 
 
+@dataclass(slots=True)
+class _Decoded:
+    """One private result slot. Workers never write to read_many's caller buffers."""
+
+    value: NDBuffer | None = None
+
+
 def scatter_chunk(
     selected: NDBuffer | None,
-    out: NDBuffer,
+    out: NDBuffer | None,
     *,
     chunk_spec: ArraySpec,
-    out_selection: SelectorTuple,
+    out_selection: SelectorTuple | _Decoded,
     drop_axes: tuple[int, ...],
 ) -> GetResult:
     """Scatter one chunk's (already-selected) decoded region into ``out``.
@@ -103,6 +110,11 @@ def scatter_chunk(
     discards the nested read's statuses; only top-level statuses reach the
     array layer).
     """
+    if isinstance(out_selection, _Decoded):
+        out_selection.value = selected
+        return GetResult(status="missing" if selected is None else "present")
+    if out is None:
+        raise TypeError("A single placement requires an output buffer")
     if selected is None:
         out[out_selection] = fill_value_or_default(chunk_spec)
         return GetResult(status="missing")
@@ -192,11 +204,11 @@ def merge_and_encode_chunk(
 
 def decode_and_scatter_chunk(
     chunk_bytes: Buffer | None,
-    out: NDBuffer,
+    out: NDBuffer | None,
     *,
     chunk_spec: ArraySpec,
     chunk_selection: SelectorTuple,
-    out_selection: SelectorTuple,
+    out_selection: SelectorTuple | _Decoded,
     drop_axes: tuple[int, ...],
     decode: Callable[[Buffer, ArraySpec], NDBuffer],
 ) -> GetResult:

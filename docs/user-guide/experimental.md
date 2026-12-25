@@ -91,6 +91,29 @@ zarr.config.set({"codec_pipeline.max_workers": None})
 On many-core nodes a pool sized to `cpu_count` can oversubscribe workloads that already parallelize at a higher level (e.g. Dask).
 `codec_pipeline.max_workers` only affects `FusedCodecPipeline`; the default `BatchedCodecPipeline` ignores it.
 
+## Implementing batched reads
+
+The pipeline method and request type are experimental. Supply a sequence of
+projections for each request and disjoint output regions. Built-in pipelines
+group compatible requests on the same store and stage one window at a time.
+Earlier windows can be visible on failure. The pipeline schedules chunks and
+codecs can issue multiple storage requests per chunk. A slow read can hold up
+the next window. Windowing limits the number of temporary decoded buffers,
+but does not impose a byte limit on the whole operation.
+
+`CodecPipeline.read_many(requests)` reads several selections of one array into
+independent output buffers. Each `ReadRequest` holds the same chunk batch,
+output buffer and dropped axes as a call to `read`. The default implementation
+calls `read` in sequence. Pipelines may override it to share work, returning
+one tuple of chunk statuses per request in the original order.
+
+The built-in pipelines can decode a whole chunk once and place different parts
+of it in several outputs. For partial decoding, they can combine identical
+slices and overlapping or adjacent ranges of complete rows. Disjoint ranges
+can require separate reads of the same shard. Partial reads with array-valued
+indices can also repeat work, even for identical views. A custom pipeline that
+implements only `read` keeps its existing behavior.
+
 ## `CacheStore`
 
 Zarr Python 3.1.4 adds [`zarr.experimental.cache_store.CacheStore`][], which provides a dual-store caching implementation
