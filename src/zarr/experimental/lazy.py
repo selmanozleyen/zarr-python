@@ -10,7 +10,12 @@ import numpy as np
 
 from zarr.core.array import Array, AsyncArray
 from zarr.core.buffer import default_buffer_prototype
-from zarr.core.indexing import BasicIndexer, CoordinateIndexer, OrthogonalIndexer
+from zarr.core.indexing import (
+    BasicIndexer,
+    CoordinateIndexer,
+    OrthogonalIndexer,
+    _IntervalDimIndexer,
+)
 from zarr.core.sync import sync
 
 if TYPE_CHECKING:
@@ -81,16 +86,20 @@ class _View:
 
     def _select(self, key: Any, mode: SelectionMode) -> Self:
         from zarr_indexing import LazyArray as IndexingArray
-        from zarr_indexing.boundary import normalize_positional_selection, split_scalar_axes
+        from zarr_indexing import boundary
 
         _check_key(key, (_View, Array, AsyncArray, IndexingArray))
-        transform = self.transform
-        if mode != "basic":
-            scalars, key = split_scalar_axes(key, transform.domain, mode)
-            if scalars is not None:
-                transform = transform[scalars]
-        literal = normalize_positional_selection(key, transform.domain, mode)
-        selected = transform[literal] if mode == "basic" else transform.select(literal, mode)
+        if hasattr(boundary, "select_positional"):
+            selected = boundary.select_positional(self.transform, key, mode)
+        else:
+            # zarr-indexing 0.3 predates select_positional and Intervals.
+            transform = self.transform
+            if mode != "basic":
+                scalars, key = boundary.split_scalar_axes(key, transform.domain, mode)
+                if scalars is not None:
+                    transform = transform[scalars]
+            literal = boundary.normalize_positional_selection(key, transform.domain, mode)
+            selected = transform[literal] if mode == "basic" else transform.select(literal, mode)
         return type(self)(self._source, selected, self._source_shape)
 
     def __getitem__(self, key: Any) -> Self:
@@ -141,6 +150,15 @@ class _View:
                 else:
                     axes.append(axis)
                     key.append(slice(start, stop, step))
+            elif mode == "orthogonal" and m.stride == 1 and hasattr(m, "intervals"):
+                from zarr_indexing.boundary import normalize_intervals
+
+                axes.append(m.dependency_axes[0])
+                grid = self._source._chunk_grid._dimensions[len(key)]
+                interval = normalize_intervals(m, grid.extent)
+                key.append(
+                    interval if isinstance(interval, slice) else _IntervalDimIndexer(interval, grid)
+                )
             else:
                 values = m.index_array
                 if m.offset or m.stride != 1:
@@ -161,7 +179,7 @@ class _View:
         if mode == "general":
             indexer = CoordinateIndexer(tuple(key), *shape_and_grid)
         elif mode == "orthogonal":
-            indexer = OrthogonalIndexer(tuple(key), *shape_and_grid)
+            indexer = OrthogonalIndexer(tuple(key), *shape_and_grid, for_read=True)
         else:
             indexer = BasicIndexer(tuple(key), *shape_and_grid)
         return indexer, axes, reverse
