@@ -377,7 +377,8 @@ def test_with_dim_names_rejects_a_non_string_entry() -> None:
     ("zarr_format", "names"),
     [(3, ("y", "x")), (3, ("y", None)), (3, ("x", "x")), (3, None), (2, None)],
 )
-def test_from_zarr_reads_stored_dimension_names(zarr_format: int, names: Any) -> None:
+@pytest.mark.parametrize("chunks", [None, (2, 2), ((2, 2, 2), (2, 2, 2, 2))])
+def test_from_zarr_reads_stored_dimension_names(zarr_format: int, names: Any, chunks: Any) -> None:
     """`from_zarr` takes the names Zarr v3 stores, v2 stores none, and the constructor takes none."""
     zarr = pytest.importorskip("zarr")
     array = zarr.create_array(
@@ -389,7 +390,12 @@ def test_from_zarr_reads_stored_dimension_names(zarr_format: int, names: Any) ->
         dimension_names=names,
     )
     array[:] = np.arange(48).reshape(6, 8)
-    view = LazyArray.from_zarr(array)
+    from zarr_indexing import dimension_grids_from_chunks
+
+    grids = None if chunks is None else dimension_grids_from_chunks(chunks, array.shape)
+    view = LazyArray.from_zarr(array, grids=grids)
+    with pytest.raises(ValueError, match="extents"):
+        LazyArray.from_zarr(array, grids=())
     plain = LazyArray(array)
     assert view.dim_names == names
     assert plain.dim_names is None
