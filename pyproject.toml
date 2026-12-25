@@ -210,6 +210,9 @@ matrix.deps.features = [
   {value = "cli", if = ["optional"]},
   {value = "cast-value-rs", if = ["optional"]},
 ]
+matrix.deps.extra-dependencies = [
+  {value = "zarr-indexing>=0.3.0", if = ["optional"]},
+]
 matrix.deps.dependency-groups = [
   {value = "remote-tests", if = ["optional"]},
 ]
@@ -278,6 +281,7 @@ features = ['remote']
 dependency-groups = ['remote-tests']
 extra-dependencies = [
     "pytest-examples",
+    "zarr-indexing>=0.3.0",
 ]
 
 [tool.ruff]
@@ -369,6 +373,7 @@ ignore = [
 "**/testing/**" = ["S101"]
 
 [tool.mypy]
+mypy_path = "packages/zarr-indexing/src"
 files = ["src", "tests"]
 python_version = "3.12"
 ignore_missing_imports = true
@@ -381,6 +386,11 @@ warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool", "truthy-iterable"]
 
 # TODO: fix the type errors in these modules and remove them from this list
+# The indexing package checks its own implementation separately.
+[[tool.mypy.overrides]]
+module = ["zarr_indexing", "zarr_indexing.*"]
+follow_imports = "silent"
+
 [[tool.mypy.overrides]]
 module = [
     "tests.test_group",
