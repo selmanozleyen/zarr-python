@@ -171,6 +171,7 @@ if TYPE_CHECKING:
     from zarr.codecs.sharding import IndexLocation, ShardingCodec
     from zarr.core.buffer import Buffer
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar
+    from zarr.experimental import AsyncLazyArray, LazyArray
     from zarr.storage import StoreLike
     from zarr.types import AnyArray, AnyAsyncArray, ArrayV2, ArrayV3, AsyncArrayV2, AsyncArrayV3
 
@@ -1734,6 +1735,13 @@ class AsyncArray[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
             prototype = default_buffer_prototype()
         indexer = BasicIndexer(selection, shape=self.metadata.shape, chunk_grid=self._chunk_grid)
         return await self._set_selection(indexer, value, prototype=prototype)
+
+    @property
+    def lazy(self) -> AsyncLazyArray:
+        """Experimental deferred indexing. Use `await view.result()` to read the selection."""
+        from zarr.experimental import AsyncLazyArray
+
+        return AsyncLazyArray._from_array(self)
 
     @property
     def oindex(self) -> AsyncOIndex[T_ArrayMetadata]:
@@ -3943,6 +3951,13 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         [set_mask_selection][zarr.Array.set_mask_selection] for documentation and
         examples."""
         return VIndex(self)
+
+    @property
+    def lazy(self) -> LazyArray:
+        """Experimental deferred indexing. Use `view.result()` to read the selection."""
+        from zarr.experimental import LazyArray
+
+        return LazyArray._from_array(self)
 
     @property
     def oindex(self) -> OIndex:
