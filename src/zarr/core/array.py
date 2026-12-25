@@ -44,6 +44,7 @@ from zarr.core.buffer.cpu import buffer_prototype as cpu_buffer_prototype
 from zarr.core.chunk_grids import (
     SHARDED_INNER_CHUNK_MAX_BYTES,
     ChunkGrid,
+    DimensionGrid,
     _is_auto,
     _is_keep,
     guess_chunks,
@@ -162,15 +163,17 @@ from zarr.storage._utils import _relativize_path
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from typing import Self
+    from typing import Self, TypeGuard
 
     import numpy.typing as npt
+    from zarr_indexing import LazyArray
 
     from zarr.abc.codec import CodecPipeline
     from zarr.abc.store import Store
     from zarr.codecs.sharding import IndexLocation, ShardingCodec
     from zarr.core.buffer import Buffer
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar
+    from zarr.experimental.lazy import AsyncLazyArray
     from zarr.storage import StoreLike
     from zarr.types import AnyArray, AnyAsyncArray, ArrayV2, ArrayV3, AsyncArrayV2, AsyncArrayV3
 
@@ -1748,6 +1751,15 @@ class AsyncArray[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         [set_mask_selection][zarr.Array.set_mask_selection] for documentation and examples."""
         return AsyncVIndex(self)
 
+    @property
+    def lazy(self) -> AsyncLazyArray:
+        """Experimental: compose a read without I/O. Use `await view.result()`."""
+        from zarr.experimental.lazy import AsyncLazyArray
+
+        if type(self) is not AsyncArray:
+            raise TypeError("AsyncArray subclasses must provide their own lazy accessor")
+        return AsyncLazyArray(Array(self).lazy)
+
     async def resize(self, new_shape: ShapeLike, delete_outside_chunks: bool = True) -> None:
         """
         Asynchronously resize the array to a new shape.
@@ -1960,6 +1972,13 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
     def _chunk_grid(self) -> ChunkGrid:
         """The chunk grid for this array, bound to the array's shape."""
         return self.async_array._chunk_grid
+
+    @property
+    def _write_chunk_grids(self) -> tuple[DimensionGrid, ...] | None:
+        """Only native indexing can safely write back unselected values."""
+        if not _is_native_array(self):
+            return None
+        return self._chunk_grid.dimensions
 
     @classmethod
     def _create(
@@ -3960,6 +3979,22 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         examples."""
         return BlockIndex(self)
 
+    @property
+    def lazy(self) -> LazyArray:
+        """Experimental: a `zarr_indexing.LazyArray` view with deferred reads.
+
+        See [lazy indexing](../../user-guide/experimental.md#lazy-indexing-with-arraylazy).
+        """
+        from zarr.experimental.lazy import _lazy_array_type, _zarr_reader
+
+        LazyArray = _lazy_array_type()
+        # Partition by storage chunk so the codec can coalesce reads within a shard.
+        view = LazyArray.from_zarr(self, grids=self._chunk_grid.dimensions)
+        # Subclasses may implement indexing that raw storage reads would bypass.
+        if _is_native_array(self):
+            return view.with_reader(_zarr_reader())
+        return view
+
     def resize(self, new_shape: ShapeLike) -> None:
         """
         Change the shape of the array by growing or shrinking one or more
@@ -5674,6 +5709,29 @@ async def _nbytes_stored(
     return await store_path.store.getsize_prefix(store_path.path)
 
 
+def _is_native_array(source: object) -> TypeGuard[AnyArray]:
+    """Raw chunk access must respect indexing overrides on either wrapper."""
+    return type(source) is Array and type(source.async_array) is AsyncArray
+
+
+def _regular_chunk_spec(
+    metadata: ArrayMetadata,
+    grid: ChunkGrid,
+    config: ArrayConfig,
+    prototype: BufferPrototype,
+) -> ArraySpec | None:
+    """Regular chunks share one codec shape, including at the array edges."""
+    if not grid.is_regular:
+        return None
+    return ArraySpec(
+        shape=grid.chunk_shape,
+        dtype=metadata.dtype,
+        fill_value=metadata.fill_value,
+        config=config,
+        prototype=prototype,
+    )
+
+
 def _get_chunk_spec(
     metadata: ArrayMetadata,
     chunk_grid: ChunkGrid,
@@ -5770,23 +5828,13 @@ async def _get_selection(
 
         # reading chunks and decoding them
         indexed_chunks = list(indexer)
-        # For regular grids, all chunks share the same ArraySpec, so build it once
-        # and reuse it to avoid per-chunk ChunkGrid lookups and ArraySpec construction.
-        regular_grid = chunk_grid.is_regular
-        if regular_grid:
-            regular_chunk_spec = ArraySpec(
-                shape=chunk_grid.chunk_shape,
-                dtype=metadata.dtype,
-                fill_value=metadata.fill_value,
-                config=_config,
-                prototype=prototype,
-            )
+        regular_chunk_spec = _regular_chunk_spec(metadata, chunk_grid, _config, prototype)
         results = await codec_pipeline.read(
             [
                 (
                     store_path / metadata.encode_chunk_key(chunk_coords),
                     regular_chunk_spec
-                    if regular_grid
+                    if regular_chunk_spec is not None
                     else _get_chunk_spec(metadata, chunk_grid, chunk_coords, _config, prototype),
                     chunk_selection,
                     out_selection,

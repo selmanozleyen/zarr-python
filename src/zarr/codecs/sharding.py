@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from itertools import batched
+from itertools import batched, pairwise
 from threading import Event
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple
 
@@ -16,7 +17,6 @@ from zarr.abc.codec import (
     ArrayBytesCodec,
     ArrayBytesCodecPartialDecodeMixin,
     ArrayBytesCodecPartialEncodeMixin,
-    BaseCodec,
     Codec,
     CodecPipeline,
     _codec_supports_sync,
@@ -31,11 +31,8 @@ from zarr.abc.store import (
     _store_supports_sync_io,
 )
 from zarr.codecs._deprecated_enum import _coerce_enum_input, _DeprecatedStrEnumMeta
-from zarr.codecs.blosc import BloscCodec
 from zarr.codecs.bytes import BytesCodec
 from zarr.codecs.crc32c_ import Crc32cCodec
-from zarr.codecs.gzip import GzipCodec
-from zarr.codecs.zstd import ZstdCodec
 from zarr.core.array_spec import ArrayConfig, ArraySpec
 from zarr.core.buffer import (
     Buffer,
@@ -53,6 +50,7 @@ from zarr.core.chunk_utils import (
     scatter_chunk,
 )
 from zarr.core.common import (
+    ChunkCoords,
     ShapeLike,
     ceildiv_int,
     concurrent_map,
@@ -86,11 +84,15 @@ from zarr.storage._common import StorePath
 from zarr.storage._utils import _normalize_byte_range_index
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Awaitable, Callable, Iterator
     from typing import Self
 
     from zarr.core.common import JSON
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar, ZDType
+
+# Inner pipelines can recurse into more shards. A scheduled chunk already
+# occupies a worker, so its children must not start another worker pool.
+_chunk_stop: ContextVar[Event | None] = ContextVar("_chunk_stop", default=None)
 
 MAX_UINT_64 = 2**64 - 1
 ShardMapping = Mapping[tuple[int, ...], Buffer | None]
@@ -101,6 +103,20 @@ IndexLocation = Literal["start", "end"]
 """Position of the shard index within the encoded shard."""
 
 INDEX_LOCATION: Final = ("start", "end")
+
+
+type _DecodedChunk = tuple[ChunkCoords, NDBuffer | None]
+
+
+def _shard_batches[T](items: Iterable[T], workers: int) -> Iterator[Iterator[T]]:
+    """Share one queue across workers so periodic gaps do not concentrate decodes."""
+    if workers == 1:
+        yield iter(items)
+        return
+    todo: deque[T | None] = deque(items)
+    todo.extend([None] * workers)
+    for _ in range(workers):
+        yield iter(todo.popleft, None)
 
 
 class ShardingCodecIndexLocation(metaclass=_DeprecatedStrEnumMeta):
@@ -1024,16 +1040,42 @@ class ShardingCodec(
             await self._read_inner(shard, shard_spec, list(indexer), out)
         return out
 
-    def _inner_decoder(
-        self, shard_spec: ArraySpec, chunk_spec: ArraySpec
-    ) -> Callable[[Buffer | None], NDBuffer | None]:
-        """Bind the transform and inner spec once for the whole shard."""
-        decode = self._get_inner_chunk_transform(shard_spec).decode_chunk
+    @staticmethod
+    def _decode_inner[T: ChunkCoords | ChunkProjection](
+        shard: ShardMapping,
+        chunk_spec: ArraySpec,
+        decode: Callable[[Buffer, ArraySpec], NDBuffer],
+        pieces: Iterable[T],
+        stop: Event | None = None,
+        *,
+        limit: int | None = None,
+        child: BytesCodec | ShardingCodec | None = None,
+    ) -> Iterator[tuple[T, NDBuffer | None]]:
+        """Decode eagerly selected regions or whole leaves shared by several destinations.
 
-        def read(buf: Buffer | None) -> NDBuffer | None:
-            return None if buf is None else decode(buf, chunk_spec)
-
-        return read
+        Missing leaves do not count against the worker's decoded-buffer budget.
+        """
+        for piece in pieces:
+            if stop is not None and stop.is_set():
+                return
+            if isinstance(piece, ChunkProjection):
+                coords, selection = piece.chunk_coords, piece.chunk_selection
+            else:
+                coords, selection = piece, None
+            if selection is not None and child is not None:
+                block = child._decode_partial_sync(
+                    _ShardingByteGetter(shard, coords), selection, chunk_spec
+                )
+            else:
+                buf = shard.get(coords)
+                block = None if buf is None else decode(buf, chunk_spec)
+                if selection is not None and block is not None:
+                    block = block[selection]
+            yield piece, block
+            if limit is not None and block is not None:
+                limit -= 1
+                if not limit:
+                    return
 
     def _partial_inner_codec(self, spec: ArraySpec) -> BytesCodec | ShardingCodec | None:
         """Only slice before decoding for a nested shard or a copying byte swap."""
@@ -1058,24 +1100,23 @@ class ShardingCodec(
         stop: Event | None = None,
     ) -> None:
         chunk_spec = self._get_chunk_spec(spec)
-        decode = self._inner_decoder(spec, chunk_spec)
+        decode = self._get_inner_chunk_transform(spec).decode_chunk
         child = self._partial_inner_codec(spec)
         if child is not None and not (
             spec.prototype == default_buffer_prototype() == numpy_buffer_prototype()
         ):
             child = None
-        for coords, selection, dest, _ in pieces:
-            if stop is not None and stop.is_set():
-                return
-            if child is not None:
-                selected = child._decode_partial_sync(
-                    _ShardingByteGetter(shard, coords), selection, chunk_spec
-                )
-            else:
-                block = decode(shard.get(coords))
-                selected = None if block is None else block[selection]
+        for piece, selected in self._decode_inner(
+            shard, chunk_spec, decode, pieces, stop, child=child
+        ):
             # Missing inner chunks of a present shard always fill.
-            scatter_chunk(selected, out, chunk_spec=chunk_spec, out_selection=dest, drop_axes=())
+            scatter_chunk(
+                selected,
+                out,
+                chunk_spec=chunk_spec,
+                out_selection=piece.out_selection,
+                drop_axes=(),
+            )
 
     async def _read_inner(
         self,
@@ -1084,7 +1125,7 @@ class ShardingCodec(
         pieces: list[ChunkProjection],
         out: NDBuffer,
     ) -> None:
-        from zarr.core.codec_pipeline import BatchedCodecPipeline
+        from zarr.core.codec_pipeline import BatchedCodecPipeline, FusedCodecPipeline
 
         if (
             type(self) is ShardingCodec
@@ -1100,7 +1141,7 @@ class ShardingCodec(
                     self._scatter_inner(shard, spec, batch, out)
                 return
             # Each batch writes a disjoint part of a private shard buffer.
-            limit = zarr_config.get("async.concurrency")
+            limit = 1 if _chunk_stop.get() is not None else zarr_config.get("async.concurrency")
             # For 32 similar chunks at a limit of 10, eight workers finish in
             # four rounds. Submitting ten jobs would still take four rounds.
             size = max(1, ceildiv_int(len(pieces), limit)) if limit else 1
@@ -1111,14 +1152,10 @@ class ShardingCodec(
                 if workers <= 1:
                     await asyncio.to_thread(self._scatter_inner, shard, spec, pieces, out, stop)
                 else:
-                    # Let workers take the next projection so repeating fill
-                    # patterns do not predetermine which worker decodes it.
-                    todo: deque[ChunkProjection | None] = deque(pieces)
-                    todo.extend([None] * workers)
                     await concurrent_map(
                         (
-                            (self._scatter_inner, shard, spec, iter(todo.popleft, None), out, stop)
-                            for _ in range(workers)
+                            (self._scatter_inner, shard, spec, batch, out, stop)
+                            for batch in _shard_batches(pieces, workers)
                         ),
                         asyncio.to_thread,
                         limit,
@@ -1134,7 +1171,30 @@ class ShardingCodec(
             (_ShardingByteGetter(shard, coords), chunk_spec, selection, dest, complete)
             for coords, selection, dest, complete in pieces
         ]
-        await pipeline.read(requests, out)
+        if _chunk_stop.get() is not None and type(pipeline) in (
+            BatchedCodecPipeline,
+            FusedCodecPipeline,
+        ):
+            for request in requests:
+                await pipeline.read([request], out)
+        else:
+            await pipeline.read(requests, out)
+
+    def _shard_coords(
+        self, coords: tuple[int, ...], grid: ChunkGrid
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Split global inner chunk coordinates into shard and local coordinates."""
+        outer = tuple(
+            dim.index_to_chunk(i * size)
+            for i, size, dim in zip(coords, self.chunk_shape, grid.dimensions, strict=True)
+        )
+        inner = tuple(
+            i - dim.chunk_offset(o) // size
+            for i, o, size, dim in zip(
+                coords, outer, self.chunk_shape, grid.dimensions, strict=True
+            )
+        )
+        return outer, inner
 
     @property
     def _is_raw_shard(self) -> bool:
@@ -1142,12 +1202,129 @@ class ShardingCodec(
 
     @property
     def _can_decode_whole_chunks(self) -> bool:
-        # Keep custom codecs and partial reads of nested shards on the pipeline.
-        return all(
-            type(c) in (BytesCodec, BloscCodec, ZstdCodec, GzipCodec, Crc32cCodec)
-            and type(c).decode is BaseCodec.decode
-            for c in self.codecs
-        )
+        from zarr.core.codec_pipeline import _can_decode_whole_chunks
+
+        return _can_decode_whole_chunks(self.codecs)
+
+    def _leaf_grid(self) -> tuple[ShardingCodec, tuple[ShardingCodec, ...]]:
+        """Follow independently readable shard indexes until a codec needs the whole block."""
+        parents = []
+        leaf = self
+        while len(leaf.codecs) == 1 and type(leaf.codecs[0]) is ShardingCodec:
+            from zarr.core.codec_pipeline import _sharding_codec
+
+            child = _sharding_codec(leaf.codec_pipeline)
+            if child is None:
+                break
+            parents.append(leaf)
+            leaf = child
+        return leaf, tuple(parents)
+
+    def _chunk_reader(
+        self,
+        byte_getter: ByteGetter,
+        shard_spec: ArraySpec,
+        coords: set[ChunkCoords],
+        workers: int,
+        crops: dict[ChunkCoords, tuple[slice, ...]] | None,
+        parents: tuple[ShardingCodec, ...],
+    ) -> Callable[[Iterator[ChunkCoords]], Awaitable[Iterable[_DecodedChunk] | None]]:
+        """Share one fetch across inner reads, including an absent shard."""
+        ready: asyncio.Event | None = None
+        shard: ShardMapping | None = None
+        spec = self._get_chunk_spec(shard_spec)
+        if crops is None:
+            decode = self._get_inner_chunk_transform(shard_spec).decode_chunk
+
+        async def read(
+            batch: Iterator[ChunkCoords],
+        ) -> Iterable[_DecodedChunk] | None:
+            nonlocal ready, shard
+            # One worker owns the fetch and its traceback. On failure the
+            # worker pool cancels the siblings waiting for its result.
+            if ready is None:
+                ready = asyncio.Event()
+                if parents:
+                    shard = await self._load_nested_chunks(byte_getter, shard_spec, coords, parents)
+                else:
+                    shard = await self._load_chunks(byte_getter, shard_spec, coords)
+                ready.set()
+            else:
+                await ready.wait()
+            if shard is None:
+                return None
+            limit = ceildiv_int(len(coords), workers)
+            if crops is None:
+                blocks = self._decode_inner(
+                    shard, spec, decode, batch, _chunk_stop.get(), limit=limit
+                )
+                if self._is_raw_shard:
+                    return blocks
+                return await asyncio.to_thread(list, blocks)
+
+            from zarr.core.codec_pipeline import _read_via_pipeline
+
+            pipeline = self._get_inner_pipeline(shard_spec)
+            result: list[_DecodedChunk] = []
+            for c in batch:
+                block = await _read_via_pipeline(
+                    pipeline, _ShardingByteGetter(shard, c), crops[c], spec
+                )
+                result.append((c, block))
+                if block is not None:
+                    limit -= 1
+                    if not limit:
+                        break
+            return result
+
+        return read
+
+    async def _load_nested_chunks(
+        self,
+        getter: ByteGetter,
+        spec: ArraySpec,
+        coords: set[ChunkCoords],
+        parents: tuple[ShardingCodec, ...],
+    ) -> ShardMapping | None:
+        """Use eager shard I/O, then select only the requested leaves in memory."""
+        levels = []
+        wanted = coords
+        for parent, codec in reversed(list(pairwise((*parents, self)))):
+            shape = codec._get_chunks_per_shard(parent._get_chunk_spec(spec))
+            groups: dict[ChunkCoords, list[ChunkCoords]] = {}
+            for c in wanted:
+                key = tuple(i // n for i, n in zip(c, shape, strict=True))
+                groups.setdefault(key, []).append(c)
+            levels.append((codec, shape, groups))
+            wanted = set(groups)
+
+        blocks = await parents[0]._load_chunks(getter, spec, wanted)
+        if blocks is None:
+            return None
+        for codec, shape, groups in reversed(levels):
+            size = codec._shard_index_size(shape)
+            data_start = size if codec.index_location == "start" else 0
+            children: ShardMutableMapping = {}
+            for key, selected in groups.items():
+                buf = blocks.get(key)
+                if buf is None:
+                    continue
+                if len(buf) < size:
+                    raise ValueError("Nested shard is too short for its index")
+                shard = await _ShardReader.from_bytes(buf, codec, shape)
+                data_end = data_start + len(buf) - size
+                starts, ends, present = shard.index.get_chunk_slices_vectorized(
+                    np.asarray(selected)
+                )
+                for c, lo, hi, valid in zip(
+                    selected, starts.tolist(), ends.tolist(), present.tolist(), strict=True
+                ):
+                    if valid:
+                        if not data_start <= lo <= hi <= data_end:
+                            raise ValueError("Nested chunk range exceeds its shard")
+                        children[c] = buf[lo:hi]
+            blocks = children
+        return blocks
 
     async def _load_chunks(
         self, byte_getter: ByteGetter, shard_spec: ArraySpec, all_chunk_coords: set[tuple[int, ...]]
@@ -1770,6 +1947,18 @@ class ShardingCodec(
 
         chunk_coord_byte_ranges = self._pair_chunks_with_byte_ranges(shard_index, all_chunk_coords)
 
+        return await self._read_ranges(
+            byte_getter, prototype, chunk_coord_byte_ranges, max_gap_bytes, max_coalesced_bytes
+        )
+
+    @staticmethod
+    async def _read_ranges(
+        byte_getter: ByteGetter,
+        prototype: BufferPrototype,
+        chunk_coord_byte_ranges: list[tuple[ChunkCoords, RangeByteRequest]],
+        max_gap_bytes: int,
+        max_coalesced_bytes: int,
+    ) -> ShardMapping | None:
         if not chunk_coord_byte_ranges:
             return {}
 
