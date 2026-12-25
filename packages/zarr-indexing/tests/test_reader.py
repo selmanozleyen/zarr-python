@@ -566,3 +566,21 @@ def test_reading_a_diagonal_gather_with_a_residual_slice_axis() -> None:
     out = np.empty((3, 2), dtype=data.dtype)
     basic_reader.read_into(data, ReadContext(transform), out)
     np.testing.assert_array_equal(out, data[rows[:, 0], cols[:, 0], :])
+
+
+@pytest.mark.parametrize("reader", [basic_reader, numpy_reader, unit_step_reader])
+@pytest.mark.parametrize("value", ["xyz\0", [1, 2]])
+def test_scalar_reader_preserves_source_dtype(reader: Any, value: Any) -> None:
+    data = np.empty((), dtype="T" if isinstance(value, str) else object)
+    data[()] = value
+    out = np.empty_like(data)
+    reader.read_into(data, ReadContext(IndexTransform.from_shape(())), out)
+    assert out.item() == value
+
+
+@pytest.mark.parametrize("mask", [(True, False), (True, True)])
+def test_scalar_reader_keeps_field_masks(mask: tuple[bool, bool]) -> None:
+    data = np.ma.array((1, 2), dtype=[("a", "i4"), ("b", "i4")], mask=mask)
+    result = LazyArray.from_numpy(data).result()
+    np.testing.assert_array_equal(np.ma.getmaskarray(result), np.ma.getmaskarray(data))
+    np.testing.assert_array_equal(result.filled(0), data.filled(0))

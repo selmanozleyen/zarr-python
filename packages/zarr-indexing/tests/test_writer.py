@@ -564,3 +564,12 @@ def test_repeated_writes_land_one_whole_value_per_cell(
             np.ma.getmaskarray(data),
             np.isin(np.arange(64), identifiers).reshape(8, 8) & (np.ma.getdata(data) % 2 == 1),
         )
+
+
+def test_affine_write_skips_grid_discovery() -> None:
+    def discover() -> None:
+        raise AssertionError("an affine assignment needs no grid")
+
+    data = np.zeros(3)
+    write_into(BasicSource(data), IndexTransform.from_shape((3,)), 1, write_grid=discover)
+    np.testing.assert_array_equal(data, np.ones(3))

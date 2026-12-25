@@ -9,13 +9,14 @@ import tracemalloc
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from zarr_indexing import LazyArray, ReadContext, basic_reader, iteration
+from zarr_indexing import ChunkPlan, LazyArray, PlanReader, ReadContext, basic_reader, iteration
 from zarr_indexing.iteration import (
     iter_by_chunk,
     iter_filled,
@@ -44,6 +45,33 @@ class CountingSource:
     def __getitem__(self, key: Any) -> Any:
         self.reads += 1
         return self._array[key]
+
+
+def test_explicit_grid_clips_partial_tail() -> None:
+    from types import SimpleNamespace
+
+    from zarr_indexing.grid import FixedDimension
+
+    class Source(CountingSource):
+        metadata = None
+
+    data = np.arange(5)
+    dim = FixedDimension(size=2, extent=5)
+    grid = SimpleNamespace(
+        extent=dim.extent,
+        index_to_chunk=dim.index_to_chunk,
+        indices_to_chunks=dim.indices_to_chunks,
+        chunk_offset=dim.chunk_offset,
+        chunk_size=dim.chunk_size,
+    )
+    with pytest.raises(TypeError, match="data_size"):
+        LazyArray.from_zarr(Source(data, (2,)), grids=(grid,))
+    view = LazyArray.from_zarr(Source(data, (2,)), grids=(dim,))
+    (result,) = iter_values([view])
+    np.testing.assert_array_equal(result, data)
+    out = np.empty_like(data)
+    list(iter_filled([(view, out)]))
+    np.testing.assert_array_equal(out, data)
 
 
 class WritableSource(CountingSource):
@@ -742,3 +770,115 @@ def test_select_together_with_a_dimension_no_view_has_raises() -> None:
     """A misspelled name would otherwise select nothing and return whole views."""
     with pytest.raises(ValueError, match=r"no view has the dimensions \['why'\]"):
         select_together({"a": _named(np.arange(6), "y")}, {"why": 0})
+
+
+@pytest.mark.parametrize("shape", [(1024, 1), (1, 1024)])
+def test_first_chunk_read_streams_axes(
+    shape: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zarr_indexing import IndexTransform, dimension_grids_from_chunks, plan_chunks
+
+    grids = dimension_grids_from_chunks((1, 1), shape)
+    plan = plan_chunks(IndexTransform.from_shape(shape), grids)
+    groups = iteration._axis_groups
+    visited = 0
+
+    def observe(*args: Any) -> Iterator[Any]:
+        nonlocal visited
+        for group in groups(*args):
+            visited += 1
+            yield group
+
+    monkeypatch.setattr(iteration, "_axis_groups", observe)
+    assert next(iteration.iter_chunk_reads(plan.partition())).chunk_coords == (0, 0)
+    assert visited == 2
+
+
+@pytest.mark.parametrize("steps", [(2, 3), (-2, 3), (2, -3), (-1, -2)])
+def test_chunk_reads_use_slices_for_ordered_axes(steps: tuple[int, int]) -> None:
+    from zarr_indexing import IndexTransform, dimension_grids_from_chunks, plan_chunks
+
+    data = np.arange(13 * 3 * 17).reshape(13, 3, 17)
+    key = (slice(None, None, steps[0]), 2, slice(None, None, steps[1]))
+    expected = data[key]
+    transform = IndexTransform.from_shape(data.shape)[key].translate_domain_by((-5, 9))
+    chunks = (5, 2, 7)
+    grids = dimension_grids_from_chunks(chunks, data.shape)
+    partition = plan_chunks(transform, grids).partition()
+    out = np.full_like(expected, -1)
+
+    # Ordered axes need no per-chunk transform decomposition.
+    with patch.object(iteration, "_decompose_unit_step", side_effect=AssertionError):
+        reads = list(iteration.iter_chunk_reads(partition))
+    for read in reads:
+        assert all(s.step in (None, 1) for s in read.crop)
+        region = tuple(
+            slice(i * n, (i + 1) * n) for i, n in zip(read.chunk_coords, chunks, strict=True)
+        )
+        read.place(data[region][read.crop], out)
+    np.testing.assert_array_equal(out, expected)
+
+
+def test_read_general_projection_with_shifted_origin() -> None:
+    from zarr_indexing import IndexTransform, dimension_grids_from_chunks, plan_chunks
+
+    data = np.arange(12)
+    transform = (
+        IndexTransform.from_shape(data.shape).oindex[[9, 1, 10, 0]].translate_domain_by((-3,))
+    )
+    partition = plan_chunks(transform, dimension_grids_from_chunks((4,), data.shape)).partition()
+    out = np.empty(4, dtype=int)
+    for read in iteration.iter_chunk_reads(partition):
+        start = read.chunk_coords[0] * 4
+        read.place(data[start : start + 4][read.crop], out)
+    np.testing.assert_array_equal(out, data[[9, 1, 10, 0]])
+
+
+def test_scalar_placement_preserves_string_dtype() -> None:
+    data = np.array(["abc"], dtype=np.dtypes.StringDType())
+    view = LazyArray.from_numpy(data)[0]
+    out = np.empty((), dtype="V3")
+    list(iter_filled([(view, out)]))
+    assert out.tobytes() == b"abc"
+
+
+def test_chunks_are_shared_only_with_the_same_plan_reader() -> None:
+    calls: list[ChunkPlan] = []
+
+    def execute(source: Any, plan: ChunkPlan, out: Any) -> None:
+        calls.append(plan)
+        basic_reader.read_into(source, ReadContext(plan.transform), out)
+
+    def other(source: Any, plan: ChunkPlan, out: Any) -> None:
+        execute(source, plan, out)
+
+    view = LazyArray(ARRAY).with_parts(ARRAY.shape)
+    first = view.with_reader(PlanReader(execute))
+    second = view.with_reader(PlanReader(other))
+    results = list(iter_values([first[:3], first[1:4], second[2:5]]))
+    assert len(calls) == 2
+    for i, result in enumerate(results):
+        np.testing.assert_array_equal(result, ARRAY[i : i + 3])
+
+
+def test_chunk_read_preserves_scalar_object() -> None:
+    from zarr_indexing import IndexTransform, plan_chunks
+
+    data = np.asarray("abc", dtype=object)
+    out = np.empty_like(data)
+    part = plan_chunks(IndexTransform.from_shape(()), ()).partition()
+    (read,) = iteration.iter_chunk_reads(part)
+    read.place(data[(*read.crop, ...)], out)
+    assert out[()] == "abc"
+
+
+def test_iteration_accepts_edge_grid() -> None:
+    from zarr_indexing.grid import EdgeDimensionGrid
+
+    class Source(CountingSource):
+        metadata = None
+
+    data = np.arange(5)
+    view = LazyArray.from_zarr(Source(data, (2,)), grids=(EdgeDimensionGrid([2, 3]),))
+    (result,) = iter_values([view])
+    np.testing.assert_array_equal(result, data)

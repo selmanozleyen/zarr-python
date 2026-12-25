@@ -58,14 +58,23 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from itertools import product
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from zarr_indexing.chunk_resolution import plan_chunks
-from zarr_indexing.lazy_array import LazyArray
+from zarr_indexing.chunk_resolution import (
+    GridPartition,
+    IndexedSet,
+    StridedSet,
+    _data_size,
+    plan_chunks,
+)
+from zarr_indexing.domain import IndexDomain
+from zarr_indexing.lazy_array import LazyArray, _partition_out_selection
 from zarr_indexing.reader import (
     _decompose_basic,
+    _decompose_unit_step,
     _lower,
 )
 from zarr_indexing.transform import IndexTransform
@@ -76,12 +85,13 @@ if TYPE_CHECKING:
 
     import numpy.typing as npt
 
-    from zarr_indexing.domain import IndexDomain
 
 __all__ = [
+    "ChunkRead",
     "Selection",
     "SelectionPlan",
     "iter_by_chunk",
+    "iter_chunk_reads",
     "iter_filled",
     "iter_values",
     "plan_selection",
@@ -96,6 +106,146 @@ __all__ = [
 
 type Selection = LazyArray | Mapping[str, LazyArray] | SelectionPlan
 """A declared selection: one view, a mapping of names to views, or a plan of either."""
+
+
+type _AxisRuns = tuple[tuple[slice, slice], ...]
+type _AxisGroup = tuple[int, slice, _AxisRuns]
+
+
+@dataclass(frozen=True, slots=True)
+class ChunkRead:
+    """One touched chunk of a selection and its zero-origin result placement.
+
+    Apply `crop` to the chunk at `chunk_coords`, then call `place` with
+    the cropped block and the destination for the whole selection.
+    Use `chunk[(*read.crop, ...)]` to preserve a zero-dimensional array
+    even when its element is a Python object.
+    """
+
+    chunk_coords: tuple[int, ...]
+    crop: tuple[slice, ...]
+    _placement: IndexTransform | tuple[_AxisRuns, ...]
+    _selection: tuple[Any, ...] = ()
+    _drop_axes: tuple[int, ...] = ()
+
+    def place(self, block: Any, out: Any) -> None:
+        """Assign an already cropped block to the destination for the whole selection."""
+        runs = self._placement
+        if isinstance(runs, IndexTransform):
+            out[(*self._selection, ...)] = _lower(block, runs)
+            return
+        if self._drop_axes:
+            block = block.squeeze(axis=self._drop_axes)
+        if len(runs) == 1:
+            for src, dst in runs[0]:
+                out[dst] = block[src]
+        else:
+            for parts in product(*runs):
+                srcs, dsts = zip(*parts, strict=True)
+                out[dsts] = block[srcs]
+
+
+def iter_chunk_reads(partition: GridPartition) -> Iterator[ChunkRead]:
+    """Project a storage partition into chunk-local crops and result placements.
+
+    Each read supplies a crop and a placement in a zero-origin output.
+    No source is read. A backend can fetch only the crop, then call
+    `read.place(cropped_block, out)` to populate the result.
+    """
+    yield from _iter_chunk_reads(partition, unit_step=True)
+
+
+def _box_drops(partition: GridPartition) -> tuple[int, ...] | None:
+    """Storage axes to squeeze for slice placement, or None for general projection."""
+    shape = partition.transform.domain.shape
+    if not shape or partition.joint_sets:
+        return None
+
+    # A fixed storage axis may supply a retained singleton dimension
+    # or disappear under integer indexing. Match from left to right.
+    dims = tuple(axis.input_dimension for axis in partition.sets)
+    drop: list[int] = []
+    for i, axis in enumerate(partition.sets):
+        j = i - len(drop)
+        if not isinstance(axis, StridedSet):
+            return None
+        elif axis.input_dimension is None:
+            if j in dims or j == len(shape) or shape[j] != 1:
+                drop.append(i)
+                continue
+        elif axis.stride == 0:
+            # A broadcast dimension repeats one value across the output.
+            return None
+        if axis.input_dimension is not None and axis.input_dimension != j:
+            return None
+    if len(dims) - len(drop) != len(shape):
+        return None
+
+    return tuple(drop)
+
+
+def _iter_chunk_reads(partition: GridPartition, *, unit_step: bool) -> Iterator[ChunkRead]:
+    drop = _box_drops(partition)
+    if drop is not None:
+        yield from _boxes(partition, drop)
+        return
+
+    # A loader with the entire chunk in memory can slice it with strides.
+    decompose = _decompose_unit_step if unit_step else _decompose_basic
+    shift = tuple(-x for x in partition.transform.domain.inclusive_min)
+    for projection in partition:
+        crop, residual = decompose(projection.chunk_transform)
+        selection = _partition_out_selection(projection.cell_transform.translate(shift))
+        yield ChunkRead(projection.chunk_coords, crop, residual, selection)
+
+
+def _axis_groups(axis: StridedSet | IndexedSet) -> Iterator[_AxisGroup]:
+    if isinstance(axis, IndexedSet):
+        raise TypeError("indexed axes require general projections")
+    for row, coord in enumerate(axis.chunk):
+        lo = int(axis.local_start[row])
+        size = int(axis.extent[row])
+        pos = int(axis.origin[row])
+        if axis.stride in (0, 1):
+            yield int(coord), slice(lo, lo + size), ((slice(0, size), slice(pos, pos + size)),)
+            continue
+        # Read a contiguous crop, then apply the stride in memory.
+        step = axis.stride
+        last = lo + (size - 1) * step
+        crop = slice(min(lo, last), max(lo, last) + 1)
+        yield int(coord), crop, ((slice(None, None, step), slice(pos, pos + size)),)
+
+
+def _axis_product(axes: Sequence[StridedSet | IndexedSet]) -> Iterator[tuple[_AxisGroup, ...]]:
+    """Stream long axes without caching their entire Cartesian product inputs."""
+    for group in _axis_groups(axes[0]):
+        if len(axes) == 1:
+            yield (group,)
+        else:
+            for rest in _axis_product(axes[1:]):
+                yield (group, *rest)
+
+
+def _boxes(partition: GridPartition, drop: tuple[int, ...]) -> Iterator[ChunkRead]:
+    axes = partition.sets
+    # A single axis can stream directly.
+    if len(axes) == 1:
+        for coord, crop, runs in _axis_groups(axes[0]):
+            yield ChunkRead((coord,), (crop,), (runs,))
+        return
+
+    # Reuse the same rows for small axes rather than rebuilding the inner
+    # axis for every outer coordinate.
+    rows = (
+        product(*(_axis_groups(axis) for axis in axes))
+        if max(partition.row_shape, default=0) <= 128
+        else _axis_product(axes)
+    )
+    for combination in rows:
+        coords, crop, runs = zip(*combination, strict=True)
+        if drop:
+            runs = tuple(r for d, r in enumerate(runs) if d not in drop)
+        yield ChunkRead(coords, crop, runs, _drop_axes=drop)
 
 
 def select_together(
@@ -136,7 +286,8 @@ class SelectionPlan:
 
     It is what `plan_chunks` finds for each view, tied to the view's source, and serves reading
     only. It holds no values and sets no order: the function that takes it decides when to
-    load each chunk.
+    load each chunk. Rebuild cached plans after upgrading zarr-indexing.
+    Their internal layout is version specific.
     """
 
     _single: bool
@@ -226,7 +377,9 @@ def _chunk_coords(selection: Selection) -> list[tuple[LazyArray, Any]]:
         return [
             (
                 view,
-                np.array([piece.coords for piece in pieces if piece.coords is not None], np.intp),
+                []
+                if view._parts is None
+                else np.array([p.read.chunk_coords for p in pieces], np.intp),
             )
             for view, pieces in selection._views.values()
         ]
@@ -287,25 +440,13 @@ class _Piece:
     source: _Source | LazyArray
     """Where the chunk is, or the view itself if its source has no grid."""
 
-    coords: tuple[int, ...] | None
-    """The index of the chunk in the grid, or `None` without a grid."""
-
     chunk_domain: IndexDomain
-    """The chunk in coordinates of the source array."""
-
-    crop: tuple[slice, ...]
-    """What to cut from the chunk first, to keep the cost to what the piece spans."""
-
-    residual: IndexTransform
-    """What to take from that."""
-
-    out: tuple[Any, ...]
-    """Where it goes in the view's values."""
+    read: ChunkRead
 
     @property
     def key(self) -> Hashable:
         """Equal for pieces that come from the same chunk."""
-        return self.source, self.coords
+        return self.source, self.read.chunk_coords
 
     def chunk(self) -> LazyArray:
         """The chunk as a view, to be read by a loader."""
@@ -325,19 +466,21 @@ def _pieces(view: LazyArray) -> list[_Piece]:
     if grids is None:
         # Without a grid there is nothing smaller than the source to share.
         whole = IndexTransform.from_shape(view.shape)
-        return [_Piece(view, None, whole.domain, (), whole, ())]
+        return [_Piece(view, whole.domain, ChunkRead((), (), whole))]
     source = _Source.of(view)
+    partition = plan_chunks(view.transform, grids).partition()
     pieces: list[_Piece] = []
-    for part in view.parts():
-        crop, residual = _decompose_basic(part.projection.chunk_transform)
-        domain = part.projection.chunk_domain
-        pieces.append(_Piece(source, part.base_coords, domain, crop, residual, part.out_selection))
+    for read in _iter_chunk_reads(partition, unit_step=False):
+        coords = read.chunk_coords
+        low = tuple(g.chunk_offset(i) for g, i in zip(grids, coords, strict=True))
+        high = tuple(x + _data_size(g, i) for x, g, i in zip(low, grids, coords, strict=True))
+        pieces.append(_Piece(source, IndexDomain(low, high), read))
     return pieces
 
 
 def _place(piece: _Piece, block: Any, out: Any) -> None:
     """Copy a piece from its loaded chunk to the array that collects the view's values."""
-    out[(*piece.out, ...)] = _lower(block[(*piece.crop, ...)], piece.residual)
+    piece.read.place(block[(*piece.read.crop, ...)], out)
 
 
 def _load(
