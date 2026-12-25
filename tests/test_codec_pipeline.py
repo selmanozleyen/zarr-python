@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -357,3 +358,68 @@ async def test_numcodecs_filter_decodes_timedelta_into_short_string(
         target[:]
     with pytest.raises(ValueError, match=match):
         target[1:2]
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+async def test_read_workers_reuse_tasks_and_report_missing_in_order(
+    monkeypatch: pytest.MonkeyPatch, sharded: bool
+) -> None:
+    from zarr.errors import ChunkNotFoundError
+
+    # Delay the first missing key until another worker has completed a later one.
+    a = zarr.create_array(
+        {},
+        shape=(16,),
+        chunks=(1,) if sharded else (2,),
+        shards=(2,) if sharded else None,
+        dtype="i4",
+        compressors=None,
+        config={"read_missing_chunks": False},
+    )
+    a[2:4] = 3
+    a[8:] = 4
+    get = a.store.get
+    later = asyncio.Event()
+    workers = set()
+
+    async def record(key: str, *args: Any, **kwargs: Any) -> Any:
+        workers.add(asyncio.current_task())
+        if key == "c/0":
+            await asyncio.wait_for(later.wait(), timeout=5)
+        block = await get(key, *args, **kwargs)
+        if key == "c/3":
+            later.set()
+        return block
+
+    monkeypatch.setattr(a.store, "get", record)
+    with zarr_config.set({"async.concurrency": 2}):
+        with pytest.raises(ChunkNotFoundError, match=r"(?s)c/0.*c/2.*c/3"):
+            await a.async_array.getitem(slice(None))
+    assert len(workers) == 2
+
+
+@pytest.mark.parametrize("error", [OSError, asyncio.CancelledError])
+async def test_eager_worker_failure_drains_siblings(
+    monkeypatch: pytest.MonkeyPatch, error: type[BaseException]
+) -> None:
+    a = zarr.create_array({}, shape=(8,), chunks=(1,), dtype="i4", compressors=None)
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    keys = []
+
+    async def fail(key: str, *args: Any, **kwargs: Any) -> Any:
+        keys.append(key)
+        if key == "c/0":
+            await started.wait()
+            raise error
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(a.store, "get", fail)
+    with zarr_config.set({"async.concurrency": 2}), pytest.raises(error):
+        await asyncio.wait_for(a.async_array.getitem(slice(None)), timeout=5)
+    assert finished.is_set()
+    assert sorted(keys) == ["c/0", "c/1"]
