@@ -401,10 +401,29 @@ np.testing.assert_array_equal(view.result(), [12, 13, 14])
 Here `zarr-indexing` composes the slices. Calling `.result()` reads the equivalent of
 `a[12:15]` through the array's existing codec pipeline. A selection can still require
 multiple storage requests. Each call reads the current data. Scalar selections return
-zero-dimensional NumPy arrays.
+zero-dimensional NumPy arrays. Create new views after resizing the source array.
 
 Use `[]` for basic indexing, `.oindex` for orthogonal indexing and `.vindex` for
 coordinate arrays or masks. Materialize array-valued indices before using them.
 For an `Array`, `np.asarray(view)` also reads the selection. For an `AsyncArray`,
 use `await view.result()` on the calling event loop. Array subclasses must provide
 their own accessor.
+
+### Reading several views
+
+`zarr.experimental.gather` returns one NumPy array per view in input order.
+Views can refer to different arrays. The synchronous function runs on Zarr's
+background event loop. In async code use `await gather_async(views)` on the
+event loop that owns the stores.
+
+```python test="true" session="lazy"
+from zarr.experimental import gather
+
+left, right = gather([a.lazy[2:5], a.lazy[7:10]])
+np.testing.assert_array_equal(left, [2, 3, 4])
+np.testing.assert_array_equal(right, [7, 8, 9])
+```
+
+For multiple nonempty views of the same array, gather submits one
+`read_many` request to that array's pipeline. Gather processes one array
+at a time, so each pipeline controls its own worker count.
