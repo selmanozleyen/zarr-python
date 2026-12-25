@@ -23,3 +23,9 @@ async def test_optional_indexing(monkeypatch: pytest.MonkeyPatch, installed: boo
             _ = source.lazy
     assert_array_equal(arr[1:10], data[1:10])
     assert_array_equal(await arr.async_array.getitem(slice(1, 10)), data[1:10])
+    from zarr.experimental import gather, gather_async
+
+    with pytest.raises(ImportError, match=message):
+        gather([])
+    with pytest.raises(ImportError, match=message):
+        await gather_async([])

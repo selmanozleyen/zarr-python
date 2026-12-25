@@ -85,37 +85,83 @@ def _place(
         piece.place(part, dest)
 
 
-async def _read_view(
-    source: AsyncArray[Any], request: LazyArray | ChunkPlan, out: npt.NDArray[Any]
+async def _read_views(
+    requests: Iterable[tuple[AsyncArray[Any], LazyArray | ChunkPlan, npt.NDArray[Any]]],
 ) -> None:
+    """Schedule validated views with one worker budget for the entire read."""
     from zarr.codecs.sharding import _chunk_stop
 
-    if not out.size:
-        return
-    pipeline = source.codec_pipeline
-    limit = zarr_config.get("async.concurrency") or 1000
-    if type(pipeline) is FusedCodecPipeline:
-        limit = min(limit, _resolve_max_workers())
-    groups = _chunk_jobs(pipeline, source, [(request, out)], limit)
     stop = Event()
+    jobs, limit = _plan_views(requests, stop)
     token = _chunk_stop.set(stop)
     try:
-        await _read_many(_schedule(groups, limit), limit, stop=stop)
+        await _read_many(jobs, limit, stop=stop)
     finally:
         stop.set()
         _chunk_stop.reset(token)
 
 
+def _plan_views(
+    requests: Iterable[tuple[AsyncArray[Any], LazyArray | ChunkPlan, npt.NDArray[Any]]],
+    stop: Event,
+) -> tuple[Iterator[_ReadJob], int]:
+    arrays: dict[int, tuple[AsyncArray[Any], list[_Read]]] = {}
+    for source, request, out in requests:
+        if out.size:
+            arrays.setdefault(id(source), (source, []))[1].append((request, out))
+
+    limit = zarr_config.get("async.concurrency") or 1000
+    queues: list[Iterator[Iterator[_ReadJob]]] = []
+    fused: list[Iterator[Iterator[_ReadJob]]] = []
+    workers = limit
+    single_source = len(arrays) == 1
+    for source, reads in arrays.values():
+        pipeline = source.codec_pipeline
+        if type(pipeline) is FusedCodecPipeline:
+            if not fused:
+                workers = min(limit, _resolve_max_workers())
+            fused.append(_chunk_jobs(pipeline, source, reads, workers, single_source=single_source))
+        else:
+            queues.append(_chunk_jobs(pipeline, source, reads, limit, single_source=single_source))
+
+    pending: Iterator[_ReadJob]
+    if not queues:
+        limit = workers
+    if workers < limit:
+        # Keep capacity for other pipelines while the Fused workers are busy.
+        fused_jobs = _schedule(_interleave(fused), workers)
+
+        async def run_fused(first: _ReadJob) -> None:
+            for i, job in enumerate(chain((first,), fused_jobs), 1):
+                if stop.is_set():
+                    return
+                await job()
+                if i % 128 == 0:
+                    await asyncio.sleep(0)
+
+        capped = (partial(run_fused, first) for first in islice(fused_jobs, workers))
+        pending = chain(capped, _schedule(_interleave(queues), limit))
+    else:
+        queues.extend(fused)
+        pending = _schedule(_interleave(queues), limit)
+    return pending, limit
+
+
+def _interleave[T](queues: Iterable[Iterator[T]]) -> Iterator[T]:
+    """Take one job per active source or shard, retiring exhausted queues."""
+    active = deque(queues)
+    while active:
+        jobs = active.popleft()
+        job = next(jobs, None)
+        if job is not None:
+            active.append(jobs)
+            yield job
+
+
 def _schedule(groups: Iterable[Iterator[_ReadJob]], limit: int) -> Iterator[_ReadJob]:
     """Start independent fetches before sharing a shard among spare workers."""
     for window in batched(groups, limit):
-        active = deque(window)
-        while active:
-            jobs = active.popleft()
-            job = next(jobs, None)
-            if job is not None:
-                active.append(jobs)
-                yield job
+        yield from _interleave(window)
 
 
 def _chunk_jobs(
@@ -123,6 +169,8 @@ def _chunk_jobs(
     source: AsyncArray[Any],
     reads: Sequence[_Read],
     limit: int,
+    *,
+    single_source: bool,
 ) -> Iterator[Iterator[_ReadJob]]:
     from zarr_indexing import ChunkPlan, IndexTransform, dimension_grids_from_chunks, plan_chunks
     from zarr_indexing.iteration import iter_chunk_reads
@@ -265,7 +313,11 @@ def _chunk_jobs(
         partition = plan.partition()
         pieces = iter_chunk_reads(partition)
         if sharding is None and len(reads) == 1:
-            initial = tuple(islice(pieces, limit))
+            # Batch point projections, but let multiple sources share the
+            # initial window instead of priming a full pool for each one.
+            initial: Iterable[ChunkRead] = islice(pieces, limit)
+            if single_source:
+                initial = tuple(initial)
             for piece in chain(initial, chain.from_iterable(batched(pieces, 128))):
                 yield jobs(piece.chunk_coords, {(): [(piece, out)]})
             return

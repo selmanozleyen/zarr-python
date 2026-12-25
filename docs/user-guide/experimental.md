@@ -142,6 +142,78 @@ Views follow zarr-indexing's selection rules, which differ from eager indexing:
 - A view does not follow a later `resize`; take a new one.
 - The view inherits Zarr v3 dimension names.
 
+### Reading several views together
+
+`gather` returns one NumPy array per view in input order. Views of the same
+underlying AsyncArray share reads of overlapping storage chunks. Opening the
+same path twice creates independent sources. Both batch functions accept a
+mix of synchronous and asynchronous views. Pass the views directly so the
+reader can share I/O. Gather uses the same chunk projections and result
+placement as `zarr_indexing.iter_filled`. Use `iter_filled` to iterate over
+completed destinations or `await gather_async(...)` to await a Zarr batch.
+
+```python
+from zarr.experimental import gather, gather_async
+
+x, y = gather([arr.lazy[0:100], arr.lazy[50:150]])
+
+# Inside an async function
+x, y = await gather_async([async_array.lazy[0:100], async_array.lazy[50:150]])
+```
+
+For sparse reads within large shards, prefer `gather`. The indexing iterators
+load whole logical parts, which default to shards on `arr.lazy`. Derive the
+selections from a single view so the iterators can share parts. For sparse
+iteration, `base = arr.lazy.with_parts(arr.chunks)` uses inner chunks. This
+can increase requests for dense reads.
+
+Each writable destination must match its view's shape. Destinations may
+be disjoint regions of a larger batch. Assignment converts to their dtype.
+For separate memory maps of one file, use disjoint byte ranges. For
+interleaved outputs, slice a single mapping so strides can be checked.
+Callers must ensure disjoint writes. Validation can miss file aliases if a
+wrapper hides the backing mapping or a mapped file has been renamed.
+Pass a sequence even for one view, as in `gather([view])`. Use `view.result()` for Array subclasses and views with a custom reader. Gather cannot safely bypass their indexing behavior.
+
+```python
+gather([arr.lazy[0:100], arr.lazy[50:150]], out=[batch_x, batch_y])
+```
+
+Output elements must occupy distinct bytes within and between destinations.
+Transposed, reversed and strided destinations are supported.
+Decoding and dtype conversion may use temporary buffers. If the read fails
+or is cancelled, the destinations may contain partial results.
+
+All arrays in a gather share the `async.concurrency` limit on chunk
+workers. Fused arrays also share the `codec_pipeline.max_workers` limit.
+These limits apply to one gather call. Separate calls have separate budgets.
+Each shard worker can issue multiple byte-range requests through
+`Store.get_ranges`, which has its own concurrency and coalescing settings.
+For ordered slices, the reader copies rectangular pieces from
+each storage chunk. Other selections may materialize chunk-local indices.
+For consecutive sharding codecs, the built-in pipelines plan on the
+deepest independently readable chunk grid. They share outer shard reads and decode
+each requested leaf once across all views of the same array. Reducing the
+store coalescing gap can skip bytes between parents. It does not prevent
+transfers of unselected bytes within a parent. A codec that wraps a whole
+shard can require decoding that block.
+The reader copies selected values directly into the destinations. It can hold the decoded
+chunks of each active shard in memory. When all inner chunks are needed,
+the reader fetches the shard in one request.
+A strided or fancy selection can still read intervening chunks.
+
+For multiple views of one array, the reader groups chunk requests before
+starting I/O. This uses memory proportional to the number of projections.
+Even for uncompressed arrays, two distant selections in one unsharded
+chunk can read the entire rectangle between them. Separate reads can
+transfer fewer bytes in that case.
+
+For a custom codec pipeline, the default batched reader calls the pipeline's
+existing `read()` once per touched storage key. For example, if two views
+select different rows of the same chunk, the pipeline reads the rectangle
+covering both requests. The reader copies each selection into its own
+destination. The pipeline sees that rectangle, which can include gaps.
+
 ## `CacheStore`
 
 Zarr Python 3.1.4 adds [`zarr.experimental.cache_store.CacheStore`][], which provides a dual-store caching implementation
