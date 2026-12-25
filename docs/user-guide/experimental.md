@@ -175,8 +175,17 @@ Callers must ensure disjoint writes. Validation can miss file aliases if a
 wrapper hides the backing mapping or a mapped file has been renamed.
 Pass a sequence even for one view, as in `gather([view])`. Use `view.result()` for Array subclasses and views with a custom reader. Gather cannot safely bypass their indexing behavior.
 
+A data loader can use `Intervals` to read runs of nonzeros from two CSR
+arrays and rows of a dense array.
+
 ```python
-gather([arr.lazy[0:100], arr.lazy[50:150]], out=[batch_x, batch_y])
+from zarr_indexing import Intervals
+
+runs = Intervals(indptr[rows], indptr[rows + 1])
+gather(
+    [data.lazy.oindex[runs], indices.lazy.oindex[runs], X.lazy.oindex[Intervals(rows, rows + 1), :]],
+    out=[batch_data, batch_indices, batch_x],
+)
 ```
 
 Output elements must occupy distinct bytes within and between destinations.
@@ -189,7 +198,7 @@ workers. Fused arrays also share the `codec_pipeline.max_workers` limit.
 These limits apply to one gather call. Separate calls have separate budgets.
 Each shard worker can issue multiple byte-range requests through
 `Store.get_ranges`, which has its own concurrency and coalescing settings.
-For ordered slices, the reader copies rectangular pieces from
+For ordered slices and runs, the reader copies rectangular pieces from
 each storage chunk. Other selections may materialize chunk-local indices.
 For consecutive sharding codecs, the built-in pipelines plan on the
 deepest independently readable chunk grid. They share outer shard reads and decode

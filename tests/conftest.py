@@ -650,3 +650,18 @@ def moto_server() -> Generator[str, None, None]:
         yield f"http://{host}:{port}/"
     finally:
         server.stop()
+
+
+@pytest.fixture(params=["indices", "intervals"])
+def run_selector(request: pytest.FixtureRequest) -> Any:
+    """Exercise the same selection with explicit indices and compact runs."""
+    if request.param == "intervals":
+        indexing = pytest.importorskip("zarr_indexing")
+        if not hasattr(indexing, "Intervals"):
+            pytest.skip("requires zarr-indexing with Intervals")
+        return indexing.Intervals
+
+    def explicit(lo: Any, hi: Any) -> npt.NDArray[np.intp]:
+        return np.concatenate([np.arange(i, j, dtype=np.intp) for i, j in zip(lo, hi, strict=True)])
+
+    return explicit
