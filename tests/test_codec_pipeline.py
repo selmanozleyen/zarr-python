@@ -697,6 +697,104 @@ async def test_batched_partial_read_yields_to_cancellation(
         assert 0 < calls <= 2
 
 
+async def test_fused_missing_reads_yield_to_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    with zarr_config.set(
+        {
+            "codec_pipeline.path": pipeline_paths[1],
+            "async.concurrency": 2,
+            "codec_pipeline.max_workers": 2,
+        }
+    ):
+        a = zarr.create_array({}, shape=(48,), chunks=(1,), dtype="i4", compressors=[GzipCodec()])
+        monkeypatch.setattr(a.store, "_supports_sync_io", False, raising=False)
+        requests = _requests(a, [slice(0, 24), slice(24, 48)])
+        for request in requests:
+            request.out.as_numpy_array().fill(-1)
+        calls = 0
+
+        async def missing(*args: Any, **kwargs: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                asyncio.get_running_loop().call_soon(task.cancel)
+
+        monkeypatch.setattr(a.store, "get", missing)
+        task = asyncio.create_task(read_many(a.async_array.codec_pipeline, requests))
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert 0 < calls <= 4
+        for request in requests:
+            np.testing.assert_array_equal(request.out.as_numpy_array(), -1)
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+async def test_batched_failure_stops_other_groups_before_cleanup(
+    compressed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with zarr_config.set(
+        {
+            "codec_pipeline.path": pipeline_paths[0],
+            "async.concurrency": 2,
+            "codec_pipeline.batch_size": 2,
+        }
+    ):
+        a = zarr.create_array(
+            {},
+            shape=(16,),
+            chunks=(1,),
+            dtype="i4",
+            compressors=[GzipCodec()] if compressed else None,
+        )
+        requests = _requests(a, [slice(0, 8), slice(8, 16)])
+        started = asyncio.Event()
+        cleanup = asyncio.Event()
+        drained = asyncio.Event()
+        calls = []
+
+        async def get(key: str, *args: Any, **kwargs: Any) -> None:
+            calls.append(key)
+            if key == "c/0":
+                await started.wait()
+                raise OSError("failed group")
+            if key == "c/1":
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cleanup.set()
+                    # Give the other group time to finish and claim more work.
+                    for _ in range(10):
+                        await asyncio.sleep(0)
+                    drained.set()
+            await cleanup.wait()
+
+        monkeypatch.setattr(a.store, "get", get)
+        with pytest.raises(OSError, match="failed group"):
+            await asyncio.wait_for(read_many(a.async_array.codec_pipeline, requests), timeout=5)
+        assert drained.is_set()
+        assert len(calls) <= 4
+
+
+async def test_shard_packing_respects_instance_decoder(
+    pipeline_class: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    data = np.arange(32)
+    a = zarr.create_array({}, data=data, chunks=(16,), shards=(32,), compressors=None)
+    monkeypatch.setattr(a.store, "_supports_sync_io", False, raising=False)
+    pipeline: Any = a.async_array.codec_pipeline
+    codec: Any = pipeline.array_bytes_codec
+    wrapped = AsyncMock(wraps=codec.decode_partial)
+    object.__setattr__(codec, "decode_partial", wrapped)
+    keys = [slice(1, 3), slice(14, 16)]
+    requests = _requests(a, keys)
+    await read_many(pipeline, requests)
+    assert wrapped.await_count == 2
+    for request, key in zip(requests, keys, strict=True):
+        np.testing.assert_array_equal(request.out.as_numpy_array(), data[key])
+
+
 @pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
 @pytest.mark.parametrize("compressed", [False, True])
 @pytest.mark.parametrize("batch_size", [1, 4])

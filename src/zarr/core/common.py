@@ -7,6 +7,7 @@ import math
 import operator
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -149,6 +150,72 @@ async def concurrent_map[T: tuple[Any, ...], V](
     limit: int | None = None,
 ) -> list[V]:
     return await asyncio.gather(*concurrent_iter(items, func, limit))
+
+
+# A failed inner batch must notify the outer workers immediately, even when
+# cancelling another GET in the batch requires asynchronous cleanup.
+_read_cleanup: ContextVar[list[asyncio.Task[None]] | None] = ContextVar(
+    "_read_cleanup", default=None
+)
+
+
+async def _map_reads[T, R](
+    items: Sequence[T],
+    read: Callable[[T], Awaitable[R]],
+    limit: int | None,
+    *,
+    grouped: bool = False,
+) -> tuple[R, ...]:
+    """Bound active reads and keep results in input order."""
+    pending = enumerate(items)
+    completed: list[R | None] = [None] * len(items)
+    tasks: list[asyncio.Task[None]] = []
+    stopping = False
+
+    async def worker() -> None:
+        nonlocal stopping
+        try:
+            for i, item in pending:
+                if stopping:
+                    break
+                completed[i] = await read(item)
+        except BaseException:
+            # Stop peers before a waiting fetch can start another decode.
+            if not stopping:
+                stopping = True
+                current = asyncio.current_task()
+                for task in tasks:
+                    if task is not current and not task.cancelling():
+                        task.cancel()
+            raise
+
+    count = min(limit or len(items), len(items))
+    cleanup: list[asyncio.Task[None]] = []
+    token = _read_cleanup.set(cleanup) if grouped else None
+    try:
+        for _ in range(count):
+            task = asyncio.create_task(worker())
+            tasks.append(task)
+            if task.done():  # An eager task factory already exhausted the input or failed.
+                break
+    finally:
+        if token is not None:
+            _read_cleanup.reset(token)
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        # Repeated cancellation could interrupt a store's cleanup. The outer
+        # call drains failed groups once it has stopped all their peers.
+        if (parent := _read_cleanup.get()) is not None:
+            parent.extend(tasks)
+        else:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    finally:
+        if cleanup:
+            await asyncio.gather(*cleanup, return_exceptions=True)
+    # On success every slot has been filled, including valid None results.
+    return cast("tuple[R, ...]", tuple(completed))
 
 
 async def concurrent_foreach[T: tuple[Any, ...]](

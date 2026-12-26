@@ -32,7 +32,7 @@ from zarr.core.chunk_utils import (
     merge_and_encode_chunk,
     scatter_chunk,
 )
-from zarr.core.common import concurrent_iter, concurrent_map
+from zarr.core.common import _map_reads, concurrent_iter, concurrent_map
 from zarr.core.config import config
 from zarr.core.decode_limit import bytes_codec_limits, with_decode_limit
 from zarr.errors import ZarrUserWarning
@@ -43,7 +43,7 @@ from zarr.registry import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
     from typing import Self
 
     from zarr.abc.store import ByteGetter, ByteSetter
@@ -364,48 +364,6 @@ async def _encode_and_write_as_completed(
         await _cancel_and_drain(chain(write_tasks, encode_futures))
 
 
-async def _map_reads[T, R](
-    items: Sequence[T], read: Callable[[T], Awaitable[R]], limit: int | None
-) -> tuple[R, ...]:
-    """Bound active reads and keep results in input order."""
-    pending = enumerate(items)
-    completed: dict[int, R] = {}
-    tasks: list[asyncio.Task[None]] = []
-    stopping = False
-
-    async def worker() -> None:
-        nonlocal stopping
-        try:
-            for i, item in pending:
-                if stopping:
-                    break
-                completed[i] = await read(item)
-        except BaseException:
-            # Stop peers before a waiting fetch can start another decode.
-            if not stopping:
-                stopping = True
-                current = asyncio.current_task()
-                for task in tasks:
-                    if task is not current and not task.cancelling():
-                        task.cancel()
-            raise
-
-    count = min(limit or len(items), len(items))
-    for _ in range(count):
-        task = asyncio.create_task(worker())
-        tasks.append(task)
-        if task.done():  # An eager task factory already exhausted the input or failed.
-            break
-    try:
-        await asyncio.gather(*tasks)
-    except BaseException:
-        # Peers have already been cancelled. Cancelling again can interrupt
-        # a store's asynchronous cleanup.
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
-    return tuple(completed[i] for i in range(len(items)))
-
-
 async def _fetch_and_place(
     batch: Sequence[_ReadItem],
     transform: ChunkTransform,
@@ -420,11 +378,22 @@ async def _fetch_and_place(
     # The shared thread pool may have grown under a larger previous setting.
     decode = asyncio.Semaphore(workers) if _pool_size > workers else None
 
+    missing = 0
+
     async def read_one(item: _ReadItem) -> GetResult:
+        nonlocal missing
         getter, spec, *_ = item
-        async with fetch:
+        await fetch.acquire()
+        try:
             raw = await getter.get(spec.prototype)
+        finally:
+            fetch.release()
         if raw is None:
+            # An inline miss skips the decoder's suspension point. Yield before
+            # the first fill, then once per window of outstanding reads.
+            if missing == 0:
+                await asyncio.sleep(0)
+            missing = (missing + 1) % (limit + workers)
             return place(item, None)
         if pool is None:
             # Give the next GET a chance to start before decoding inline.
@@ -868,7 +837,15 @@ async def _read_many(
     codec = pipeline.array_bytes_codec
     partial = pipeline.supports_partial_decode
     builtin = type(pipeline) is BatchedCodecPipeline or type(pipeline) is FusedCodecPipeline
-    shard = codec if builtin and partial and type(codec) is ShardingCodec else None
+    shard = (
+        codec
+        if builtin
+        and partial
+        and type(codec) is ShardingCodec
+        and getattr(codec.decode_partial, "__func__", None)
+        is ArrayBytesCodecPartialDecodeMixin.decode_partial
+        else None
+    )
     batch, order, single_store = _plan_reads(requests, partial=partial, shard=shard)
     if not batch:
         return tuple(() for _ in requests)
@@ -1091,13 +1068,13 @@ class BatchedCodecPipeline(CodecPipeline):
         if self.supports_partial_decode:
             batch = list(batch_info)
             codec = self.array_bytes_codec
-            chunks: Iterable[NDBuffer | None]
             if (
                 out is None
-                and type(self) is BatchedCodecPipeline
                 and isinstance(codec, ArrayBytesCodecPartialDecodeMixin)
-                and getattr(codec.decode_partial, "__func__", None)
-                is ArrayBytesCodecPartialDecodeMixin.decode_partial
+                and any(
+                    isinstance(dst, _ReadTargets) and dst.rows is not None
+                    for _, _, _, dst, _ in batch
+                )
             ):
                 chunks = await _decode_grouped_partial(codec, batch)
             else:
@@ -1175,7 +1152,7 @@ class BatchedCodecPipeline(CodecPipeline):
                 return await self.__read_batch(group, None, drop_axes)
 
             groups = list(batched(batch_info, self.batch_size))
-            batches = await _map_reads(groups, read_group, limit)
+            batches = await _map_reads(groups, read_group, limit, grouped=self.batch_size > 1)
             return tuple(chain.from_iterable(batches))
 
         batch_results = await concurrent_map(
