@@ -160,7 +160,12 @@ class _View:
                     # CoordinateIndexer broadcasts these axes with the point arrays.
                     shape = [1] * self.ndim
                     shape[axis] = -1
-                    key.append(np.arange(start, stop, step, dtype=np.intp).reshape(shape))
+                    # arange(start, stop, step) can round down the count for large strides.
+                    coords = np.arange(self.shape[axis], dtype=np.intp)
+                    if coords.size > 1:  # A singleton's stride may exceed intp.
+                        coords *= step
+                    coords += start
+                    key.append(coords.reshape(shape))
                 else:
                     axes.append(axis)
                     key.append(slice(start, stop, step))

@@ -243,3 +243,13 @@ def test_lazy_large_composed_stride() -> None:
     a = zarr.create_array({}, data=np.arange(4), chunks=(2,))
     view = a.lazy[:: 2**32][:: 2**32]
     assert_array_equal(view.oindex[[0, 0]].result(), [0, 0])
+
+
+def test_lazy_coordinates_with_large_stride() -> None:
+    step = 2**53
+    a = zarr.create_array({}, shape=(step + 1, 2, 2), chunks=(1, 2, 2), dtype="i4")
+    a[step] = 1
+    view = a.lazy[::step].vindex[..., [0, 1], [1, 0]]
+    assert_array_equal(view.result(), [[0, 0], [1, 1]])
+    single = a.lazy[::step][::step].vindex[..., [0, 1], [1, 0]]
+    assert_array_equal(single.result(), [[0, 0]])
