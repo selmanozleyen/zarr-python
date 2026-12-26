@@ -23,7 +23,7 @@ import numpy as np
 from typing_extensions import Sentinel, deprecated
 
 import zarr
-from zarr.abc.codec import ArrayArrayCodec, ArrayBytesCodec, BytesBytesCodec, Codec
+from zarr.abc.codec import ArrayArrayCodec, ArrayBytesCodec, BytesBytesCodec, Codec, ReadRequest
 from zarr.abc.numcodec import Numcodec, _is_numcodec
 from zarr.codecs._v2 import V2Codec
 from zarr.codecs.bytes import BytesCodec
@@ -92,6 +92,7 @@ from zarr.core.indexing import (
     BasicSelection,
     BlockIndex,
     BlockIndexer,
+    ChunkProjection,
     CoordinateIndexer,
     CoordinateSelection,
     Fields,
@@ -166,7 +167,7 @@ if TYPE_CHECKING:
 
     import numpy.typing as npt
 
-    from zarr.abc.codec import CodecPipeline
+    from zarr.abc.codec import CodecPipeline, GetResult
     from zarr.abc.store import Store
     from zarr.codecs.sharding import IndexLocation, ShardingCodec
     from zarr.core.buffer import Buffer
@@ -1490,6 +1491,33 @@ class AsyncArray[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
             out=out,
             fields=fields,
         )
+
+    async def _get_selections(
+        self, selections: Sequence[tuple[Indexer, NDBuffer]], *, prototype: BufferPrototype
+    ) -> None:
+        """Read preallocated, nonempty selections from one array."""
+        # Only strict reads need the projections again to report missing chunks.
+        chunks = [
+            indexer if self.config.read_missing_chunks else list(indexer)
+            for indexer, _ in selections
+        ]
+        requests = [
+            _read_request(
+                self.store_path,
+                self.metadata,
+                self.config,
+                self._chunk_grid,
+                batch,
+                prototype,
+                out,
+                indexer.drop_axes,
+            )
+            for batch, (indexer, out) in zip(chunks, selections, strict=True)
+        ]
+        results = await self.codec_pipeline.read_many(requests)
+        if not self.config.read_missing_chunks:
+            for batch, statuses in zip(chunks, results, strict=True):
+                _check_missing(self.store_path, self.metadata, batch, statuses)
 
     async def getitem(
         self,
@@ -5709,6 +5737,69 @@ def _get_chunk_spec(
     )
 
 
+def _read_request(
+    store_path: StorePath,
+    metadata: ArrayMetadata,
+    config: ArrayConfig,
+    chunk_grid: ChunkGrid,
+    chunks: Iterable[ChunkProjection],
+    prototype: BufferPrototype,
+    out: NDBuffer,
+    drop_axes: tuple[int, ...],
+) -> ReadRequest:
+    """Turn native projections into a single pipeline request."""
+    if metadata.zarr_format == 2:
+        config = replace(config, order=metadata.order)
+    # Regular chunks all share one spec, including boundary chunks.
+    regular = chunk_grid.is_regular
+    if regular:
+        spec = ArraySpec(
+            shape=chunk_grid.chunk_shape,
+            dtype=metadata.dtype,
+            fill_value=metadata.fill_value,
+            config=config,
+            prototype=prototype,
+        )
+    return ReadRequest(
+        [
+            (
+                store_path / metadata.encode_chunk_key(coords),
+                spec
+                if regular
+                else _get_chunk_spec(metadata, chunk_grid, coords, config, prototype),
+                selection,
+                destination,
+                complete,
+            )
+            for coords, selection, destination, complete in chunks
+        ],
+        out,
+        drop_axes,
+    )
+
+
+def _check_missing(
+    store_path: StorePath,
+    metadata: ArrayMetadata,
+    chunks: Iterable[ChunkProjection],
+    results: tuple[GetResult, ...],
+) -> None:
+    missing_info = []
+    for chunk, result in zip(chunks, results, strict=True):
+        if result["status"] == "missing":
+            coords = chunk[0]
+            key = metadata.encode_chunk_key(coords)
+            missing_info.append(f"  chunk '{key}' (grid position {coords})")
+    if missing_info:
+        chunks_str = "\n".join(missing_info)
+        raise ChunkNotFoundError(
+            f"{len(missing_info)} chunk(s) not found in store '{store_path}'.\n"
+            f"Set the 'array.read_missing_chunks' config to True to fill "
+            f"missing chunks with the fill value.\n"
+            f"Missing chunks:\n{chunks_str}"
+        )
+
+
 async def _get_selection(
     store_path: StorePath,
     metadata: ArrayMetadata,
@@ -5778,55 +5869,22 @@ async def _get_selection(
             order=order,
         )
     if product(indexer.shape) > 0:
-        # need to use the order from the metadata for v2
-        _config = config
-        if metadata.zarr_format == 2:
-            _config = replace(_config, order=order)
-
-        # reading chunks and decoding them
-        indexed_chunks = list(indexer)
-        # For regular grids, all chunks share the same ArraySpec, so build it once
-        # and reuse it to avoid per-chunk ChunkGrid lookups and ArraySpec construction.
-        regular_grid = chunk_grid.is_regular
-        if regular_grid:
-            regular_chunk_spec = ArraySpec(
-                shape=chunk_grid.chunk_shape,
-                dtype=metadata.dtype,
-                fill_value=metadata.fill_value,
-                config=_config,
-                prototype=prototype,
-            )
-        results = await codec_pipeline.read(
-            [
-                (
-                    store_path / metadata.encode_chunk_key(chunk_coords),
-                    regular_chunk_spec
-                    if regular_grid
-                    else _get_chunk_spec(metadata, chunk_grid, chunk_coords, _config, prototype),
-                    chunk_selection,
-                    out_selection,
-                    is_complete_chunk,
-                )
-                for chunk_coords, chunk_selection, out_selection, is_complete_chunk in indexed_chunks
-            ],
+        chunks = list(indexer)
+        request = _read_request(
+            store_path,
+            metadata,
+            config,
+            chunk_grid,
+            chunks,
+            prototype,
             out_buffer,
-            drop_axes=indexer.drop_axes,
+            indexer.drop_axes,
         )
-        if _config.read_missing_chunks is False:
-            missing_info = []
-            for i, result in enumerate(results):
-                if result["status"] == "missing":
-                    coords = indexed_chunks[i][0]
-                    key = metadata.encode_chunk_key(coords)
-                    missing_info.append(f"  chunk '{key}' (grid position {coords})")
-            if missing_info:
-                chunks_str = "\n".join(missing_info)
-                raise ChunkNotFoundError(
-                    f"{len(missing_info)} chunk(s) not found in store '{store_path}'.\n"
-                    f"Set the 'array.read_missing_chunks' config to True to fill "
-                    f"missing chunks with the fill value.\n"
-                    f"Missing chunks:\n{chunks_str}"
-                )
+        results = await codec_pipeline.read(
+            request.batch_info, request.out, drop_axes=request.drop_axes
+        )
+        if not config.read_missing_chunks:
+            _check_missing(store_path, metadata, chunks, results)
     if isinstance(indexer, BasicIndexer) and indexer.shape == ():
         return out_buffer.as_scalar()
     return out_buffer.as_ndarray_like()
