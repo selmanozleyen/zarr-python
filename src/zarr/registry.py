@@ -6,7 +6,7 @@ import warnings
 from collections import defaultdict
 from collections.abc import Mapping
 from importlib.metadata import entry_points as get_entry_points
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 import numpy as np
 
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
         Codec,
         CodecJSON_V2,
         CodecPipeline,
+        SupportsReadMany,
     )
     from zarr.abc.numcodec import Numcodec
     from zarr.abc.url_pipeline import URLPipelineAdapter
@@ -45,6 +46,7 @@ __all__ = [
     "register_codec",
     "register_ndbuffer",
     "register_pipeline",
+    "register_read_many",
     "register_url_adapter",
 ]
 
@@ -261,6 +263,7 @@ class Registry[T](dict[str, type[T]]):
 
 
 _codec_registries: dict[str, Registry[Codec]] = defaultdict(Registry)
+_read_many_pipelines: list[type[SupportsReadMany]] = []
 _pipeline_registry: Registry[CodecPipeline] = Registry()
 _buffer_registry: Registry[Buffer] = Registry()
 _ndbuffer_registry: Registry[NDBuffer] = Registry()
@@ -360,6 +363,23 @@ def register_codec(key: str, codec_cls: type[Codec], *, qualname: str | None = N
 
 def register_pipeline(pipe_cls: type[CodecPipeline]) -> None:
     _pipeline_registry.register(pipe_cls)
+
+
+def register_read_many(pipe_cls: type[SupportsReadMany]) -> None:
+    """Opt this exact pipeline class into experimental multi-output reads.
+
+    Subclasses must define their own method and register separately, since an
+    inherited batch implementation could bypass their custom read behavior.
+    This does not change the configured pipeline.
+    """
+    if "read_many" not in vars(pipe_cls) or not callable(getattr(pipe_cls, "read_many", None)):
+        raise TypeError("The pipeline class must define its own read_many method")
+    if not any(cls is pipe_cls for cls in _read_many_pipelines):
+        _read_many_pipelines.append(pipe_cls)
+
+
+def _supports_read_many(pipeline: object) -> TypeGuard[SupportsReadMany]:
+    return any(type(pipeline) is cls for cls in _read_many_pipelines)
 
 
 def register_ndbuffer(cls: type[NDBuffer], qualname: str | None = None) -> None:
