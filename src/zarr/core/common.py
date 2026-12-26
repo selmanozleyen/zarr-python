@@ -145,6 +145,49 @@ async def concurrent_map[T: tuple[Any, ...], V](
     return await asyncio.gather(*concurrent_iter(items, func, limit))
 
 
+async def _map_reads[T, R](
+    items: Sequence[T], read: Callable[[T], Awaitable[R]], limit: int | None
+) -> tuple[R, ...]:
+    """Bound active reads and keep results in input order."""
+    pending = enumerate(items)
+    completed: list[R | None] = [None] * len(items)
+    tasks: list[asyncio.Task[None]] = []
+    stopping = False
+
+    async def worker() -> None:
+        nonlocal stopping
+        try:
+            for i, item in pending:
+                if stopping:
+                    break
+                completed[i] = await read(item)
+        except BaseException:
+            # Stop peers before a waiting fetch can start another decode.
+            if not stopping:
+                stopping = True
+                current = asyncio.current_task()
+                for task in tasks:
+                    if task is not current and not task.cancelling():
+                        task.cancel()
+            raise
+
+    count = min(limit or len(items), len(items))
+    for _ in range(count):
+        task = asyncio.create_task(worker())
+        tasks.append(task)
+        if task.done():  # An eager task factory already exhausted the input or failed.
+            break
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        # Peers have already been cancelled. Cancelling again can interrupt
+        # a store's asynchronous cleanup.
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    # On success every slot has been filled, including valid None results.
+    return cast("tuple[R, ...]", tuple(completed))
+
+
 async def concurrent_foreach[T: tuple[Any, ...]](
     items: Iterable[T],
     func: Callable[..., Awaitable[object]],
