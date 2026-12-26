@@ -440,6 +440,6 @@ np.testing.assert_array_equal(left, [2, 3, 4])
 np.testing.assert_array_equal(right, [7, 8, 9])
 ```
 
-For multiple nonempty views of the same array, gather submits one
-`read_many` request to that array's pipeline. Gather processes one array
-at a time, so each pipeline controls its own worker count.
+For multiple nonempty views of the same array, gather calls the pipeline's
+`read_many` once if available. Otherwise it calls `read` for each view in order.
+Gather processes one array at a time, so each pipeline controls its own worker count.
