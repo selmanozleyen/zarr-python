@@ -369,6 +369,8 @@ split at chunk boundaries. A chunk containing several pieces can require
 temporary integer indices for those pieces. Contiguous output positions use
 a slice. Revisiting chunks out of order can require both source and output
 indices for every selected element, retained together until the read finishes.
+A single contiguous run stays compact on reversed or strided views. Multiple
+runs on these views can require indices for the whole axis.
 Interval writes are unsupported.
 
 ## Lazy indexing

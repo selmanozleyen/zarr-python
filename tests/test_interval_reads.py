@@ -42,6 +42,10 @@ async def test_interval_read_path(
         raise AssertionError("expanded the full interval selector")
 
     monkeypatch.setattr(zi.Intervals, "indices", fail)
+    for step in (-1, 2):
+        view = a.lazy[::step, :].oindex[zi.Intervals([1], [15]), 2]
+        assert_array_equal(view.result(), data[::step, 2][1:15])
+
     for key, expected in [
         ((runs, runs), data[np.ix_(indices, indices)]),
         ((runs, 1), data[indices, 1]),
