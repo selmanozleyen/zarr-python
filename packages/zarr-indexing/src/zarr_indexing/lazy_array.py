@@ -160,13 +160,10 @@ from typing import TYPE_CHECKING, Any, Protocol, SupportsIndex, cast
 
 import numpy as np
 
+from zarr_indexing._affine import checked_affine
 from zarr_indexing._labels import Labels, match_dimensions
 from zarr_indexing._selector import is_bool_scalar
-from zarr_indexing.boundary import (
-    SelectionMode,
-    normalize_positional_selection,
-    split_scalar_axes,
-)
+from zarr_indexing.boundary import SelectionMode, select_positional
 from zarr_indexing.chunk_resolution import (
     ChunkProjection,
     plan_chunks,
@@ -174,6 +171,7 @@ from zarr_indexing.chunk_resolution import (
 from zarr_indexing.domain import IndexDomain
 from zarr_indexing.errors import BoundsCheckError
 from zarr_indexing.grid import DimensionGrid, FixedDimension, dimension_grids_from_chunks
+from zarr_indexing.intervals import Intervals, index_extremes
 from zarr_indexing.output_map import ArrayMap, ConstantMap, DimensionMap
 from zarr_indexing.reader import (
     ReadContext,
@@ -381,7 +379,9 @@ def _partition_out_selection(
                 )
                 coordinates = output_map.offset + output_map.stride * axis.reshape(shape)
             else:
-                coordinates = output_map.offset + output_map.stride * output_map.index_array
+                coordinates = checked_affine(
+                    output_map.offset, output_map.stride, output_map.index_array
+                )
             correlated_selectors.append(np.asarray(coordinates, dtype=np.intp))
         return tuple(correlated_selectors)
 
@@ -403,9 +403,7 @@ def _partition_out_selection(
             )
         else:
             selectors.append(
-                (output_map.offset + output_map.stride * output_map.index_array.ravel()).astype(
-                    np.intp
-                )
+                checked_affine(output_map.offset, output_map.stride, output_map.index_array.ravel())
             )
     if n_array_maps > 1:
         axes = [
@@ -878,8 +876,8 @@ class LazyArray:
                 last = m.offset + m.stride * (domain.exclusive_max[d] - 1)
                 bounds.append((min(first, last), max(first, last) + 1))
             else:
-                coords = m.offset + m.stride * m.index_array
-                bounds.append((int(coords.min()), int(coords.max()) + 1))
+                ends = [m.offset + m.stride * e for e in index_extremes(m)]
+                bounds.append((min(ends), max(ends) + 1))
         return tuple(bounds)
 
     def strides(self) -> tuple[int, ...] | None:
@@ -1109,21 +1107,7 @@ class LazyArray:
         return _LazyVIndex(self._select)
 
     def _select(self, selection: Any, mode: SelectionMode) -> LazyArray:
-        transform = self._transform
-        if mode != "basic":
-            # This frontend applies scalar integers first, dropping their axes,
-            # then normalizes its supported advanced-indexing forms.
-            scalar_selection, selection = split_scalar_axes(selection, transform.domain, mode)
-            if scalar_selection is not None:
-                transform = transform.select(scalar_selection, "basic")
-        literal = normalize_positional_selection(selection, transform.domain, mode)
-        if mode == "basic":
-            # IndexTransform's basic path includes NumPy's `None`/newaxis.
-            # `selection_to_transform` intentionally exposes a narrower basic
-            # selection contract and rejects it.
-            composed = transform[literal]
-        else:
-            composed = transform.select(literal, mode)
+        composed = select_positional(self._transform, selection, mode)
         return LazyArray._derive(self._array, composed, self._parts, self._reader)
 
     def __getitem__(self, selection: Any) -> LazyArray:
@@ -1215,6 +1199,8 @@ class LazyArray:
             axis = names.index(name)
             if isinstance(wanted, slice):
                 rest[axis] = wanted
+            elif isinstance(wanted, Intervals):
+                raise IndexError("Use .oindex with Intervals and positional bounds")
             elif is_bool_scalar(wanted):
                 raise IndexError(f"dimension {name!r} takes a boolean array, not a boolean scalar")
             elif np.ndim(wanted) == 0:
