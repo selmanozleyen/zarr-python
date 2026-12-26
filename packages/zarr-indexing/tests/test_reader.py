@@ -566,3 +566,19 @@ def test_reading_a_diagonal_gather_with_a_residual_slice_axis() -> None:
     out = np.empty((3, 2), dtype=data.dtype)
     basic_reader.read_into(data, ReadContext(transform), out)
     np.testing.assert_array_equal(out, data[rows[:, 0], cols[:, 0], :])
+
+
+@pytest.mark.parametrize(
+    ("offset", "indices", "expected"),
+    [(np.uint64(0), [140, 141], [140, 141]), (np.int8(123), [2, 4], [125, 127])],
+)
+def test_array_map_numpy_offset(offset: int, indices: list[int], expected: list[int]) -> None:
+    data = np.arange(200)
+    transform = IndexTransform(
+        IndexDomain.from_shape((2,)), (ArrayMap(np.array(indices), offset=offset),)
+    )
+    out = np.empty(2, dtype=data.dtype)
+    basic_reader.read_into(data, ReadContext(transform), out)
+    np.testing.assert_array_equal(out, expected)
+    view = LazyArray.from_numpy(data)[transform]
+    assert view.bounding_box() == ((expected[0], expected[-1] + 1),)

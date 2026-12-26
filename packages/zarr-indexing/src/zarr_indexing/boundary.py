@@ -25,9 +25,12 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from zarr_indexing._selector import as_scalar_index, is_bool_scalar, require_index
+from zarr_indexing.intervals import IntervalArrayMap, Intervals
 
 if TYPE_CHECKING:
     from zarr_indexing.domain import IndexDomain
+    from zarr_indexing.output_map import ArrayMap
+    from zarr_indexing.transform import IndexTransform
 
 SelectionMode = Literal["basic", "orthogonal", "vectorized"]
 
@@ -139,6 +142,8 @@ def _expanded_axis_walk(entries: tuple[Any, ...], ndim: int, mode: SelectionMode
                 "boolean scalars are not valid indices; use a boolean array "
                 "matching the shape of the axes it selects"
             )
+        if mode == "vectorized" and isinstance(sel, Intervals):
+            raise IndexError("Intervals select along one axis; use .oindex")
     if sum(1 for sel in entries if sel is Ellipsis) > 1:
         raise IndexError("an index can only have a single ellipsis ('...')")
     consumed = sum(_axes_consumed(sel, mode) for sel in entries if sel is not Ellipsis)
@@ -190,6 +195,59 @@ def validate_advanced_selection(
             raise IndexError(
                 f"arrays used as indices must be of integer or boolean type; got dtype {arr.dtype}"
             )
+
+
+def normalize_intervals(selection: Intervals | ArrayMap, size: int) -> slice | IndexTransform:
+    """Lower one interval axis to a bounded slice or a compact one-dimensional transform."""
+    from zarr_indexing.domain import IndexDomain
+    from zarr_indexing.transform import IndexTransform
+
+    if isinstance(selection, Intervals):
+        runs, offset = selection, 0
+    elif isinstance(selection, IntervalArrayMap):
+        if selection.stride != 1:
+            raise ValueError("Resolving intervals requires a unit stride")
+        runs, offset = selection.intervals, selection.offset
+    else:
+        raise TypeError("Expected intervals or an interval map")
+    if not runs.size:
+        return slice(0, 0)
+    # Check in Python integers. The exclusive endpoint may exceed intp.
+    lo, hi = runs.lo, runs.hi
+    start = int(lo[0] if lo.size == 1 else lo.min()) + offset
+    stop = int(hi[0] if hi.size == 1 else hi.max()) + offset
+    if start < 0 or stop > size:
+        raise IndexError("Intervals outside array bounds")
+    if lo.size == 1:
+        return slice(start, stop)
+    domain = IndexDomain.from_shape((runs.size,))
+    return IndexTransform(domain, (IntervalArrayMap(runs, 0, 1, offset, 1),))
+
+
+def select_positional(
+    transform: IndexTransform, selection: Any, mode: SelectionMode
+) -> IndexTransform:
+    """Compose a NumPy-style selection while preserving literal origins on slice axes."""
+    if mode != "basic":
+        scalars, selection = split_scalar_axes(selection, transform.domain, mode)
+        if scalars is not None:
+            transform = transform[scalars]
+
+    # Rebase interval axes before shifting their exclusive ends beyond intp.
+    domain = transform.domain
+    if mode == "orthogonal" and any(domain.inclusive_min):
+        entries = selection if isinstance(selection, tuple) else (selection,)
+        origins = list(domain.inclusive_min)
+        axes = _expanded_axis_walk(entries, domain.ndim, mode)
+        for sel, axis in zip(entries, axes, strict=True):
+            if isinstance(sel, Intervals):
+                origins[axis] = 0
+        if tuple(origins) != domain.inclusive_min:
+            transform = transform.translate_domain_to(tuple(origins))
+
+    literal = normalize_positional_selection(selection, transform.domain, mode)
+    # Basic indexing also accepts None/newaxis.
+    return transform[literal] if mode == "basic" else transform.select(literal, mode)
 
 
 def split_scalar_axes(
@@ -364,6 +422,10 @@ def normalize_positional_selection(
         size = shape[axis]
         if arr is not None:
             result.append(_normalize_int_array(arr, size, axis) + origin[axis])
+        elif isinstance(sel, Intervals):
+            if sel.size > 0 and (int(sel.lo.min()) < 0 or int(sel.hi.max()) > size):
+                raise IndexError(f"intervals out of bounds for axis {axis} with size {size}")
+            result.append(sel._shifted(origin[axis]))  # pyright: ignore[reportPrivateUsage]
         elif isinstance(sel, slice):
             start, stop, step = _normalize_slice(sel, size, axis)
             result.append(slice(start + origin[axis], stop + origin[axis], step))

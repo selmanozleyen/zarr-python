@@ -26,6 +26,15 @@ class TestComposeConstantInner:
 class TestComposeDimensionInner:
     """Inner = DimensionMap."""
 
+    def test_composed_array_map_has_independent_shape(self) -> None:
+        identity = IndexTransform.from_shape((10,))
+        selection = identity.oindex[[2, 5, 7]]
+        composed = selection.compose(identity)
+        original = selection.output[0]
+        assert isinstance(original, ArrayMap)
+        original.index_array.resize((1, 3))
+        assert composed.apply((1,)) == (5,)
+
     def test_dimension_inner_constant_outer(self) -> None:
         outer = IndexTransform(
             domain=IndexDomain.from_shape((10,)),
