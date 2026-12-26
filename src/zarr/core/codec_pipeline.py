@@ -29,13 +29,13 @@ from zarr.core.chunk_utils import (
     merge_and_encode_chunk,
     scatter_chunk,
 )
-from zarr.core.common import concurrent_iter, concurrent_map
+from zarr.core.common import concurrent_map
 from zarr.core.config import config
 from zarr.errors import ZarrUserWarning
 from zarr.registry import register_pipeline
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
     from typing import Self
 
     from zarr.abc.store import ByteGetter, ByteSetter
@@ -233,61 +233,75 @@ async def _cancel_and_drain(futures: Iterable[asyncio.Future[Any]]) -> None:
     await asyncio.gather(*pending, return_exceptions=True)
 
 
+async def _map_reads[T, R](
+    items: Sequence[T], read: Callable[[T], Awaitable[R]], limit: int | None
+) -> tuple[R, ...]:
+    """Bound active reads and keep results in input order."""
+    pending = enumerate(items)
+    completed: dict[int, R] = {}
+    tasks: list[asyncio.Task[None]] = []
+    stopping = False
+
+    async def worker() -> None:
+        nonlocal stopping
+        try:
+            for i, item in pending:
+                if stopping:
+                    break
+                completed[i] = await read(item)
+        except BaseException:
+            # Stop peers before a waiting fetch can start another decode.
+            if not stopping:
+                stopping = True
+                current = asyncio.current_task()
+                for task in tasks:
+                    if task is not current and not task.cancelling():
+                        task.cancel()
+            raise
+
+    count = min(limit or len(items), len(items))
+    for _ in range(count):
+        task = asyncio.create_task(worker())
+        tasks.append(task)
+        if task.done():  # An eager task factory already exhausted the input or failed.
+            break
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        # Peers have already been cancelled. Cancelling again can interrupt
+        # a store's asynchronous cleanup.
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    return tuple(completed[i] for i in range(len(items)))
+
+
 async def _fetch_and_decode_as_completed(
     batch: Sequence[tuple[ByteGetter | None, ArraySpec]],
     transform: ChunkTransform,
-) -> list[NDBuffer | None]:
-    """Concurrently fetch each chunk's bytes and decode it as fetches complete.
-
-    Decoding overlaps with in-flight fetches: each chunk is decoded the moment
-    its bytes arrive (in a thread pool when one is available, otherwise inline)
-    rather than waiting for the whole batch to land. A `None` byte getter fetches
-    nothing and decodes to `None`. Results are returned in input order.
-    """
-    max_workers = _resolve_max_workers()
-    pool = _get_pool(max_workers) if max_workers > 1 else None
+) -> tuple[NDBuffer | None, ...]:
+    """Overlap I/O with decoding without queuing a whole batch of encoded chunks."""
+    workers = _resolve_max_workers()
+    pool = _get_pool(workers) if workers > 1 else None
     loop = asyncio.get_running_loop()
-    decode_futures: list[asyncio.Future[NDBuffer | None]] = [loop.create_future() for _ in batch]
+    limit = config.get("async.concurrency") or len(batch)
+    fetch = asyncio.Semaphore(limit)
 
-    async def _fetch(
-        idx: int, byte_getter: ByteGetter | None, prototype: BufferPrototype
-    ) -> tuple[int, Buffer | None]:
-        return idx, None if byte_getter is None else await byte_getter.get(prototype)
+    async def read_one(i: int) -> NDBuffer | None:
+        getter, spec = batch[i]
+        if getter is None:
+            return None
+        async with fetch:
+            raw = await getter.get(spec.prototype)
+        if raw is None:
+            return None
+        if pool is None:
+            # Give the next GET a chance to start before decoding inline.
+            await asyncio.sleep(0)
+            return transform.decode_chunk(raw, spec)
+        return await loop.run_in_executor(pool, transform.decode_chunk, raw, spec)
 
-    def _decode(buffer: Buffer | None, chunk_spec: ArraySpec) -> NDBuffer | None:
-        return None if buffer is None else transform.decode_chunk(buffer, chunk_spec)
-
-    fetch_tasks = concurrent_iter(
-        [
-            (idx, byte_getter, chunk_spec.prototype)
-            for idx, (byte_getter, chunk_spec) in enumerate(batch)
-        ],
-        _fetch,
-        config.get("async.concurrency"),
-    )
-    try:
-        for fetch_coro in asyncio.as_completed(fetch_tasks):
-            idx, buffer = await fetch_coro
-            chunk_spec = batch[idx][1]
-            # Bridge both paths to asyncio.Future so the final collection loop
-            # can `await` uniformly without blocking the event loop. For the
-            # pool path that means `wrap_future` (not `pool.submit(...).result()`,
-            # which would block the loop thread for the duration of every decode
-            # — freezing any unrelated coroutines sharing this loop).
-            if pool is None:
-                decode_futures[idx].set_result(_decode(buffer, chunk_spec))
-            else:
-                decode_futures[idx] = asyncio.wrap_future(pool.submit(_decode, buffer, chunk_spec))
-
-        return await asyncio.gather(*decode_futures)
-    finally:
-        # On the happy path every future here is already done, so this is a
-        # no-op; on failure it stops abandoned fetches/decodes from
-        # continuing to run unattended after this function has raised. A
-        # single call over both iterables (not two sequential calls) so that
-        # outer-task cancellation during the first drain can't skip the
-        # second, leaving its futures/tasks unobserved.
-        await _cancel_and_drain(chain(fetch_tasks, decode_futures))
+    # Keep the fetch slots available while other workers wait for the decoder.
+    return await _map_reads(range(len(batch)), read_one, limit + workers)
 
 
 async def _encode_and_write_as_completed(
@@ -369,7 +383,7 @@ async def _async_read_fallback(
     sync IO / sync transform is unavailable).
     """
 
-    chunk_array_batch: list[NDBuffer | None]
+    chunk_array_batch: Sequence[NDBuffer | None]
 
     if isinstance(pipeline, FusedCodecPipeline) and pipeline.sync_transform is not None:
         chunk_array_batch = await _fetch_and_decode_as_completed(
