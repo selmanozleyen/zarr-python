@@ -23,6 +23,7 @@ from zarr.storage import MemoryStore
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator, Sequence
+    from typing import Never
 
     from zarr.abc.codec import Codec
     from zarr.core.indexing import Selector
@@ -33,6 +34,25 @@ def _enable_rectilinear_chunks() -> Generator[None]:
     """Enable rectilinear chunks for all tests in this module."""
     with zarr_config.set({"array.rectilinear_chunks": True}):
         yield
+
+
+async def test_single_partial_decode_yields_before_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A single inline read must still allow pending cancellation to run."""
+    a = zarr.create_array({}, data=np.arange(4), chunks=(4,), compressors=None)
+    arr = a.async_array
+    codec = BytesCodec()
+    prototype = default_buffer_prototype()
+    spec = _get_chunk_spec(arr.metadata, arr._chunk_grid, (0,), arr.config, prototype)
+    getter = arr.store_path / arr.metadata.encode_chunk_key((0,))
+
+    async def unexpected_get(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("read started after cancellation")
+
+    monkeypatch.setattr(a.store, "get", unexpected_get)
+    task = asyncio.create_task(codec.decode_partial([(getter, (slice(1, 3),), spec)]))
+    asyncio.get_running_loop().call_soon(task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 pipeline_paths = [
@@ -50,7 +70,7 @@ def pipeline_class(request: pytest.FixtureRequest) -> Generator[str]:
 
 
 @pytest.mark.parametrize("stage", ["bytes", "array", "filter", "list_subclass"])
-def test_batched_decode_reused_buffer(stage: str) -> None:
+async def test_batched_decode_reused_buffer(stage: str) -> None:
     """A streaming decoder can overwrite its result on the next iteration."""
 
     class ScratchCodec(BytesCodec):
@@ -105,6 +125,12 @@ def test_batched_decode_reused_buffer(stage: str) -> None:
             filters=[TransposeCodec(order=(0,))] if stage == "filter" else [],
         )
         np.testing.assert_array_equal(a[:], data)
+        # Separate one-chunk requests can now share a full decode batch.
+        keys = [slice(0, 2), slice(4, 6)]
+        requests = _requests(a, keys)
+        await a.async_array.codec_pipeline.read_many(requests)
+        for request, key in zip(requests, keys, strict=True):
+            np.testing.assert_array_equal(request.out.as_numpy_array(), data[key])
 
 
 # ---------------------------------------------------------------------------
@@ -612,11 +638,11 @@ async def test_pipeline_private_name_collision(pipeline_class: str) -> None:
     from zarr.core.codec_pipeline import BatchedCodecPipeline, FusedCodecPipeline
 
     class CustomBatched(BatchedCodecPipeline):
-        def _read(self, getter: Any) -> None:
+        async def _execute_read(self, *args: Any, **kwargs: Any) -> Never:
             pytest.fail("private subclass helper called")
 
     class CustomFused(FusedCodecPipeline):
-        def _read(self, getter: Any) -> None:
+        async def _execute_read(self, *args: Any, **kwargs: Any) -> Never:
             pytest.fail("private subclass helper called")
 
     a = zarr.create_array({}, data=np.arange(2), chunks=(1,), compressors=None)
