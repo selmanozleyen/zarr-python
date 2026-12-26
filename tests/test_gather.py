@@ -178,17 +178,31 @@ def test_rejects_invalid_views_before_io() -> None:
     assert store.counter["get"] == 0
 
 
+def test_gather_with_read_only_pipeline() -> None:
+    from types import SimpleNamespace
+
+    arr = make_array()
+    pipeline = SimpleNamespace(read=arr.async_array.codec_pipeline.read)
+    object.__setattr__(arr.async_array, "codec_pipeline", pipeline)
+    first, second = gather([arr.lazy[3, ::-1], arr.lazy[1:4]])
+    assert_array_equal(first, DATA[3, ::-1])
+    assert_array_equal(second, DATA[1:4])
+
+
 def test_read_many_called_once_per_array(monkeypatch: pytest.MonkeyPatch) -> None:
-    from zarr.abc.codec import CodecPipeline
+    from zarr.abc.codec import SupportsReadMany
 
     left, right = make_array(), make_array()
+    pipeline = left.async_array.codec_pipeline
+    assert isinstance(pipeline, SupportsReadMany)
+    original = type(pipeline).read_many
     calls = []
 
     async def record(self: Any, requests: Any) -> Any:
         calls.append(len(requests))
-        return await CodecPipeline.read_many(self, requests)
+        return await original(self, requests)
 
-    monkeypatch.setattr(type(left.async_array.codec_pipeline), "read_many", record)
+    monkeypatch.setattr(type(pipeline), "read_many", record)
     views = [left.lazy[3:7], right.lazy[1:3], left.lazy[3, ::-1], right.lazy[1, 2]]
     for result, expected in zip(
         gather(views), (DATA[3:7], DATA[1:3], DATA[3, ::-1], DATA[1, 2]), strict=True

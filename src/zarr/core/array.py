@@ -57,6 +57,7 @@ from zarr.core.chunk_key_encodings import (
     V2ChunkKeyEncoding,
     parse_chunk_key_encoding,
 )
+from zarr.core.codec_pipeline import read_many
 from zarr.core.common import (
     JSON,
     ZARR_JSON,
@@ -1514,7 +1515,7 @@ class AsyncArray[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
             )
             for batch, (indexer, out) in zip(chunks, selections, strict=True)
         ]
-        results = await self.codec_pipeline.read_many(requests)
+        results = await read_many(self.codec_pipeline, requests)
         if not self.config.read_missing_chunks:
             for batch, statuses in zip(chunks, results, strict=True):
                 _check_missing(self.store_path, self.metadata, batch, statuses)
