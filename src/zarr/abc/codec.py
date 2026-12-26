@@ -35,6 +35,7 @@ __all__ = [
     "CodecPipeline",
     "GetResult",
     "ReadRequest",
+    "SupportsReadMany",
     "SupportsSyncCodec",
 ]
 
@@ -51,6 +52,19 @@ class ReadRequest(NamedTuple):
     batch_info: Sequence[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]]
     out: NDBuffer
     drop_axes: tuple[int, ...] = ()
+
+
+@runtime_checkable
+class SupportsReadMany(Protocol):
+    """Optional experimental capability for reading several selections of one array."""
+
+    async def read_many(self, requests: Sequence[ReadRequest]) -> tuple[tuple[GetResult, ...], ...]:
+        """Read into disjoint destinations, optionally sharing work across requests.
+
+        Return one tuple per request, with one result per input chunk in order,
+        including repeated chunks.
+        """
+        ...
 
 
 type CodecInput = NDBuffer | Buffer
@@ -505,21 +519,6 @@ class CodecPipeline:
             One result per chunk in ``batch_info``.
         """
         ...
-
-    async def read_many(self, requests: Sequence[ReadRequest]) -> tuple[tuple[GetResult, ...], ...]:
-        """Experimental method to read several selections of one array into independent destinations.
-
-        Each request has the arguments of `read`. Output regions must be disjoint.
-        Return one tuple per request, with one result per input chunk in order,
-        including repeated chunks. Implementations may share work across requests.
-        The default calls `read` sequentially and inherits its cancellation behavior.
-        With the built-in Batched and Fused pipelines, no further writes to the
-        destinations occur after this method exits, even on cancellation.
-        """
-        results = []
-        for batch, out, drop_axes in requests:
-            results.append(await self.read(batch, out, drop_axes=drop_axes))
-        return tuple(results)
 
     @abstractmethod
     async def write(
