@@ -91,6 +91,30 @@ zarr.config.set({"codec_pipeline.max_workers": None})
 On many-core nodes a pool sized to `cpu_count` can oversubscribe workloads that already parallelize at a higher level (e.g. Dask).
 `codec_pipeline.max_workers` only affects `FusedCodecPipeline`; the default `BatchedCodecPipeline` ignores it.
 
+## Implementing batched reads
+
+`zarr.core.codec_pipeline.read_many(pipeline, requests)` reads several selections
+of one array into independent output buffers. Each `ReadRequest` holds the same
+chunk batch, output buffer and dropped axes as a call to `read`.
+
+To share work across requests, implement `read_many(requests)` as described by
+`zarr.abc.codec.SupportsReadMany` and explicitly opt in with
+`zarr.registry.register_read_many(MyPipeline)`. Registration applies to that
+exact class. A subclass must define its own method and register separately
+to avoid bypassing its custom `read` behavior. No inheritance is required.
+For unregistered pipelines Zarr calls `read` once per request in order, even
+if the pipeline has an unrelated method named `read_many`.
+
+Always fill each request's `out` buffer. Return one tuple of chunk statuses
+per request in the original order, or `None` if statuses are unavailable.
+The sequential fallback returns `None` if any call omits statuses.
+Checking for missing chunks with `read_missing_chunks=False` requires statuses.
+
+Output regions must be disjoint. A failure can leave completed writes visible.
+The sequential fallback inherits the cancellation behavior of the pipeline's
+`read` method. If it leaves background writes running, wait for them to finish
+before reusing the buffers.
+
 ## `CacheStore`
 
 Zarr Python 3.1.4 adds [`zarr.experimental.cache_store.CacheStore`][], which provides a dual-store caching implementation
