@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from itertools import batched, chain, pairwise
 from typing import TYPE_CHECKING, Any, Protocol
@@ -23,20 +24,20 @@ from zarr.abc.codec import (
 from zarr.core.chunk_utils import (
     ChunkTransform,
     _merge_chunk_array,
+    _ReadTargets,
     chunk_is_empty,
     decode_and_scatter_chunk,
     evolve_codecs,
-    fill_value_or_default,
     merge_and_encode_chunk,
     scatter_chunk,
 )
-from zarr.core.common import concurrent_iter, concurrent_map
+from zarr.core.common import _map_reads, concurrent_iter, concurrent_map
 from zarr.core.config import config
 from zarr.errors import ZarrUserWarning
-from zarr.registry import _supports_read_many, register_pipeline
+from zarr.registry import _supports_read_many, register_pipeline, register_read_many
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
     from typing import Self
 
     from zarr.abc.store import ByteGetter, ByteSetter
@@ -45,6 +46,9 @@ if TYPE_CHECKING:
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar, ZDType
     from zarr.core.indexing import SelectorTuple
     from zarr.core.metadata.v3 import ChunkGridMetadata
+
+
+type _ReadItem = tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple | _ReadTargets, bool]
 
 
 _pool: ThreadPoolExecutor | None = None
@@ -353,62 +357,106 @@ async def _encode_and_write_as_completed(
         await _cancel_and_drain(chain(write_tasks, encode_futures))
 
 
-async def _async_read_fallback(
-    pipeline: CodecPipeline,
-    batch: list[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]],
-    out: NDBuffer,
+async def _fetch_and_place(
+    batch: Sequence[_ReadItem],
+    transform: ChunkTransform,
+    place: Callable[[_ReadItem, NDBuffer | None], GetResult],
+) -> tuple[GetResult, ...]:
+    """Place each full Fused read_many result before taking another chunk."""
+    workers = _resolve_max_workers()
+    pool = _get_pool(workers) if workers > 1 else None
+    loop = asyncio.get_running_loop()
+    limit = config.get("async.concurrency") or len(batch)
+    fetch = asyncio.Semaphore(limit)
+    # The shared thread pool may have grown under a larger previous setting.
+    decode = asyncio.Semaphore(workers) if _pool_size > workers else None
+
+    missing = 0
+
+    async def read_one(item: _ReadItem) -> GetResult:
+        nonlocal missing
+        getter, spec, *_ = item
+        await fetch.acquire()
+        try:
+            raw = await getter.get(spec.prototype)
+        finally:
+            fetch.release()
+        if raw is None:
+            # An inline miss skips the decoder's suspension point. Yield before
+            # the first fill, then once per window of outstanding reads.
+            if missing == 0:
+                await asyncio.sleep(0)
+            missing = (missing + 1) % (limit + workers)
+            return place(item, None)
+        if pool is None:
+            # Give the next GET a chance to start before decoding inline.
+            await asyncio.sleep(0)
+            chunk = transform.decode_chunk(raw, spec)
+        elif decode is None:
+            chunk = await loop.run_in_executor(pool, transform.decode_chunk, raw, spec)
+        else:
+            async with decode:
+                chunk = await loop.run_in_executor(pool, transform.decode_chunk, raw, spec)
+        return place(item, chunk)
+
+    # Keep fetch slots available while other workers wait for the decoder.
+    return await _map_reads(batch, read_one, limit + workers)
+
+
+def _scatter_partial(
+    chunks: Iterable[NDBuffer | None],
+    batch: Sequence[_ReadItem],
+    out: NDBuffer | None,
     drop_axes: tuple[int, ...],
 ) -> tuple[GetResult, ...]:
-    """Async fallback read used when no fast-path is available.
+    """Consume borrowed buffers before advancing the decoder's iterator."""
+    return tuple(
+        scatter_chunk(chunk, out, chunk_spec=spec, out_selection=target, drop_axes=drop_axes)
+        for chunk, (_, spec, _, target, _) in zip(chunks, batch, strict=True)
+    )
 
-    Fetches every chunk's bytes via `concurrent_map` (sized by
-    `async.concurrency`), decodes the batch through `pipeline.decode`,
-    then scatters each decoded chunk into `out` at its `out_selection`.
 
-    Used by both `BatchedCodecPipeline.read_batch` (non-partial-decode
-    branch) and `FusedCodecPipeline.read` (when the store does not advertise
-    sync IO / sync transform is unavailable).
-    """
+async def _async_read_fallback(
+    pipeline: CodecPipeline,
+    batch: list[_ReadItem],
+    out: NDBuffer | None,
+    drop_axes: tuple[int, ...],
+) -> tuple[GetResult, ...]:
+    """Fetch and decode full chunks for Batched and asynchronous Fused reads."""
 
-    chunk_array_batch: list[NDBuffer | None]
+    def place(item: _ReadItem, chunk: NDBuffer | None) -> GetResult:
+        _, spec, selection, target, _ = item
+        return scatter_chunk(
+            None if chunk is None else chunk[selection],
+            out,
+            chunk_spec=spec,
+            out_selection=target,
+            drop_axes=drop_axes,
+        )
 
+    chunks: Iterable[NDBuffer | None]
     if isinstance(pipeline, FusedCodecPipeline) and pipeline.sync_transform is not None:
-        chunk_array_batch = await _fetch_and_decode_as_completed(
-            [(byte_getter, chunk_spec) for byte_getter, chunk_spec, *_ in batch],
-            pipeline.sync_transform,
+        if out is None:
+            return await _fetch_and_place(batch, pipeline.sync_transform, place)
+        chunks = await _fetch_and_decode_as_completed(
+            [(getter, spec) for getter, spec, *_ in batch], pipeline.sync_transform
         )
     else:
-        chunk_bytes_batch = await concurrent_map(
-            [(byte_getter, array_spec.prototype) for byte_getter, array_spec, *_ in batch],
-            lambda byte_getter, prototype: byte_getter.get(prototype),
-            config.get("async.concurrency"),
-        )
-        chunk_array_batch = list(
-            await pipeline.decode(
-                [
-                    (chunk_bytes, chunk_spec)
-                    for chunk_bytes, (_, chunk_spec, *_) in zip(
-                        chunk_bytes_batch, batch, strict=False
-                    )
-                ],
+        limit = config.get("async.concurrency")
+        buffers: Sequence[Buffer | None]
+        if out is None and len(batch) > 1:
+            # Stop the rest of this group too if one GET fails.
+            buffers = await _map_reads(batch, lambda item: item[0].get(item[1].prototype), limit)
+        else:
+            buffers = await concurrent_map(
+                [(getter, spec.prototype) for getter, spec, *_ in batch],
+                lambda getter, prototype: getter.get(prototype),
+                limit,
             )
+        chunks = await pipeline.decode(
+            [(raw, spec) for raw, (_, spec, *_) in zip(buffers, batch, strict=True)]
         )
-
-    results: list[GetResult] = []
-    for chunk_array, (_, chunk_spec, chunk_selection, out_selection, _) in zip(
-        chunk_array_batch, batch, strict=True
-    ):
-        selected = None if chunk_array is None else chunk_array[chunk_selection]
-        results.append(
-            scatter_chunk(
-                selected,
-                out,
-                chunk_spec=chunk_spec,
-                out_selection=out_selection,
-                drop_axes=drop_axes,
-            )
-        )
-    return tuple(results)
+    return tuple(place(item, chunk) for item, chunk in zip(batch, chunks, strict=True))
 
 
 async def _async_write_fallback(
@@ -602,6 +650,108 @@ class AsyncChunkTransform:
         return bb_data
 
 
+def _row_span(selection: SelectorTuple, shape: tuple[int, ...]) -> slice | None:
+    """A contiguous run of complete rows. Combining these introduces no gaps."""
+    if not isinstance(selection, tuple) or not selection or len(selection) != len(shape):
+        return None
+    first = selection[0]
+    if not isinstance(first, slice):
+        return None
+    start, stop, step = first.indices(shape[0])
+    if step != 1 or start >= stop:
+        return None
+    for axis, size in zip(selection[1:], shape[1:], strict=True):
+        if not isinstance(axis, slice) or axis.indices(size) != (0, size, 1):
+            return None
+    return slice(start, stop)
+
+
+type _GroupedRead = tuple[ByteGetter, ArraySpec, SelectorTuple, _ReadTargets, bool]
+
+
+def _plan_reads(
+    requests: Sequence[ReadRequest], *, partial: bool
+) -> tuple[list[_GroupedRead], list[list[int]], bool]:
+    """Group compatible chunks, merging only touching or overlapping full rows."""
+    from zarr.storage._common import StorePath
+
+    order = [[0] * len(req.batch_info) for req in requests]
+    groups: dict[object, list[tuple[int, int, slice | None]]] = {}
+    store = None
+    single_store = True
+    for i, request in enumerate(requests):
+        for j, (getter, spec, selection, _, _) in enumerate(request.batch_info):
+            if type(getter) is not StorePath or (store is not None and getter.store is not store):
+                # Only coalesce paths belonging to the same store.
+                single_store = False
+                groups[object()] = [(i, j, None)]
+                continue
+            store = getter.store
+            span = _row_span(selection, spec.shape) if partial else None
+            key = (getter.path, spec, selection if partial and span is None else None)
+            try:
+                groups.setdefault(key, []).append((i, j, span))
+            except TypeError:
+                # An unhashable selection or spec gets its own read.
+                groups[object()] = [(i, j, span)]
+    batch: list[_GroupedRead] = []
+    for parts in groups.values():
+        if len(parts) > 1 and parts[0][2] is not None:
+            parts.sort(key=lambda part: part[2].start if part[2] is not None else 0)
+        rows = None
+        for pos, (i, j, span) in enumerate(parts):
+            items, out, axes = requests[i]
+            getter, spec, selection, destination, complete = items[j]
+            if pos == 0 or (span is not None and rows is not None and span.start > rows.stop):
+                rows = span
+                crop = selection if partial else (Ellipsis,)
+                batch.append((getter, spec, crop, _ReadTargets(), complete))
+            elif span is not None and rows is not None and span.stop > rows.stop:
+                rows = slice(rows.start, span.stop)
+                crop = (rows,) + (slice(None),) * (len(spec.shape) - 1)
+                batch[-1] = (getter, spec, crop, batch[-1][3], False)
+
+            relative: SelectorTuple | None = None if partial else selection
+            if span is not None and rows is not None:
+                relative = slice(span.start - rows.start, span.stop - rows.start)
+            batch[-1][3].placements.append((out, relative, destination, axes))
+            order[i][j] = len(batch) - 1
+    return batch, order, single_store
+
+
+def _use_sync_read(pipeline: FusedCodecPipeline, getter: ByteGetter) -> bool:
+    """StorePath always has get_sync, so check the underlying store."""
+    from zarr.abc.store import SyncByteGetter, _store_supports_sync_io
+    from zarr.storage._common import StorePath
+
+    if pipeline.sync_transform is None:
+        return False
+    if isinstance(getter, StorePath):
+        return _store_supports_sync_io(getter.store)
+    return isinstance(getter, SyncByteGetter)
+
+
+async def _revoke_placements(group: Sequence[_GroupedRead]) -> None:
+    """Detach all outputs, then let copies that already started finish."""
+    copies = [targets.revoke() for _, _, _, targets, _ in group]
+    active = [copy for copy in copies if copy is not None]
+    if not active:
+        return
+
+    # Workers signal completion directly, even if all executor threads are busy.
+    # Defer any further cancellation until the caller can safely reuse its buffers.
+    cleanup = asyncio.gather(*active)
+    cancelled = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    cleanup.result()
+    if cancelled is not None:
+        raise cancelled
+
+
 class _SupportsRead(Protocol):
     async def read(
         self,
@@ -627,6 +777,24 @@ async def read_many(
         if statuses is not None:
             results.append(statuses)
     return tuple(results) if len(results) == len(requests) else None
+
+
+async def _read_many(
+    pipeline: BatchedCodecPipeline | FusedCodecPipeline, requests: Sequence[ReadRequest]
+) -> tuple[tuple[GetResult, ...], ...]:
+    batch, order, single_store = _plan_reads(requests, partial=pipeline.supports_partial_decode)
+    if not batch:
+        return tuple(() for _ in requests)
+
+    try:
+        if isinstance(pipeline, FusedCodecPipeline) and not single_store:
+            results = await pipeline._read_mixed(batch)
+        else:
+            results = await pipeline._execute_read(batch, None)
+    except BaseException:
+        await _revoke_placements(batch)
+        raise
+    return tuple(tuple(results[i].copy() for i in positions) for positions in order)
 
 
 @dataclass(frozen=True)
@@ -819,27 +987,20 @@ class BatchedCodecPipeline(CodecPipeline):
         out: NDBuffer,
         drop_axes: tuple[int, ...] = (),
     ) -> tuple[GetResult, ...]:
+        return await self.__read_batch(batch_info, out, drop_axes)
+
+    async def __read_batch(
+        self,
+        batch_info: Iterable[_ReadItem],
+        out: NDBuffer | None,
+        drop_axes: tuple[int, ...] = (),
+    ) -> tuple[GetResult, ...]:
         if self.supports_partial_decode:
-            results: list[GetResult] = []
-            batch_info_list = list(batch_info)
-            chunk_array_batch = await self.decode_partial_batch(
-                [
-                    (byte_getter, chunk_selection, chunk_spec)
-                    for byte_getter, chunk_spec, chunk_selection, *_ in batch_info_list
-                ]
+            batch = list(batch_info)
+            chunks = await self.decode_partial_batch(
+                [(getter, selection, spec) for getter, spec, selection, *_ in batch]
             )
-            for chunk_array, (_, chunk_spec, _, out_selection, _) in zip(
-                chunk_array_batch, batch_info_list, strict=False
-            ):
-                if chunk_array is not None:
-                    if drop_axes:
-                        chunk_array = chunk_array.squeeze(axis=drop_axes)
-                    out[out_selection] = chunk_array
-                    results.append(GetResult(status="present"))
-                else:
-                    out[out_selection] = fill_value_or_default(chunk_spec)
-                    results.append(GetResult(status="missing"))
-            return tuple(results)
+            return _scatter_partial(chunks, batch, out, drop_axes)
         return await _async_read_fallback(self, list(batch_info), out, drop_axes)
 
     async def write_batch(
@@ -886,24 +1047,39 @@ class BatchedCodecPipeline(CodecPipeline):
             output.extend(await self.encode_batch(single_batch_info))
         return output
 
+    async def read_many(self, requests: Sequence[ReadRequest]) -> tuple[tuple[GetResult, ...], ...]:
+        return await _read_many(self, requests)
+
     async def read(
         self,
         batch_info: Iterable[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]],
         out: NDBuffer,
         drop_axes: tuple[int, ...] = (),
     ) -> tuple[GetResult, ...]:
+        return await BatchedCodecPipeline._execute_read(self, batch_info, out, drop_axes)
+
+    async def _execute_read(
+        self,
+        batch_info: Iterable[_ReadItem],
+        out: NDBuffer | None,
+        drop_axes: tuple[int, ...] = (),
+    ) -> tuple[GetResult, ...]:
+        limit = config.get("async.concurrency")
+        if out is None:
+
+            async def read_group(group: tuple[_ReadItem, ...]) -> tuple[GetResult, ...]:
+                return await self.__read_batch(group, None, drop_axes)
+
+            groups = list(batched(batch_info, self.batch_size))
+            batches = await _map_reads(groups, read_group, limit, grouped=self.batch_size > 1)
+            return tuple(chain.from_iterable(batches))
+
         batch_results = await concurrent_map(
-            [
-                (single_batch_info, out, drop_axes)
-                for single_batch_info in batched(batch_info, self.batch_size)
-            ],
+            [(group, out, drop_axes) for group in batched(batch_info, self.batch_size)],
             self.read_batch,
-            config.get("async.concurrency"),
+            limit,
         )
-        results: list[GetResult] = []
-        for batch in batch_results:
-            results.extend(batch)
-        return tuple(results)
+        return tuple(chain.from_iterable(batch_results))
 
     async def write(
         self,
@@ -1010,6 +1186,7 @@ def codecs_from_list_unchecked(
 
 
 register_pipeline(BatchedCodecPipeline)
+register_read_many(BatchedCodecPipeline)
 
 
 @dataclass(frozen=True)
@@ -1182,6 +1359,15 @@ class FusedCodecPipeline(CodecPipeline):
         the read selection. Otherwise the pipeline fetches the full
         blob and decodes the whole chunk.
         """
+        return self.__read_sync(batch_info, out, drop_axes, max_workers)
+
+    def __read_sync(
+        self,
+        batch_info: Iterable[_ReadItem],
+        out: NDBuffer | None,
+        drop_axes: tuple[int, ...] = (),
+        max_workers: int = 1,
+    ) -> tuple[GetResult, ...]:
         transform = self.sync_transform
         if transform is None:
             raise RuntimeError(
@@ -1205,7 +1391,7 @@ class FusedCodecPipeline(CodecPipeline):
         if self.supports_partial_decode and hasattr(codec, "_decode_partial_sync"):
 
             def _read_one(
-                item: tuple[Any, ArraySpec, SelectorTuple, SelectorTuple, bool],
+                item: tuple[Any, ArraySpec, SelectorTuple, SelectorTuple | _ReadTargets, bool],
             ) -> GetResult:
                 byte_getter, chunk_spec, chunk_selection, out_selection, _ = item
                 # the partial decode returns the already-selected region
@@ -1221,7 +1407,7 @@ class FusedCodecPipeline(CodecPipeline):
         else:
             # Per-chunk fused path: fetch + decode + scatter as one task.
             def _read_one(
-                item: tuple[Any, ArraySpec, SelectorTuple, SelectorTuple, bool],
+                item: tuple[Any, ArraySpec, SelectorTuple, SelectorTuple | _ReadTargets, bool],
             ) -> GetResult:
                 byte_getter, chunk_spec, chunk_selection, out_selection, _ = item
                 raw = byte_getter.get_sync(prototype=chunk_spec.prototype)
@@ -1234,6 +1420,35 @@ class FusedCodecPipeline(CodecPipeline):
                     drop_axes=drop_axes,
                     decode=transform.decode_chunk,
                 )
+
+        if out is None and len(batch) > 1:
+            worker_count = min(max_workers, len(batch))
+            # Observe failures in completion order even when every chunk has a worker.
+            pending = deque(enumerate(batch))
+            results: list[GetResult | None] = [None] * len(batch)
+
+            def worker() -> None:
+                while True:
+                    try:
+                        i, item = pending.popleft()
+                    except IndexError:
+                        return
+                    targets = item[3]
+                    if isinstance(targets, _ReadTargets) and not targets.placements:
+                        return
+                    try:
+                        results[i] = _read_one(item)
+                    except BaseException:
+                        pending.clear()
+                        raise
+
+            if max_workers == 1:
+                worker()
+            else:
+                pool = _get_pool(max_workers)
+                for done in as_completed([pool.submit(worker) for _ in range(worker_count)]):
+                    done.result()
+            return tuple(result for result in results if result is not None)
 
         if max_workers > 1 and len(batch) > 1:
             pool = _get_pool(max_workers)
@@ -1327,69 +1542,78 @@ class FusedCodecPipeline(CodecPipeline):
 
     # -- async read/write --
 
+    async def read_many(self, requests: Sequence[ReadRequest]) -> tuple[tuple[GetResult, ...], ...]:
+        return await _read_many(self, requests)
+
     async def read(
         self,
         batch_info: Iterable[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]],
         out: NDBuffer,
         drop_axes: tuple[int, ...] = (),
     ) -> tuple[GetResult, ...]:
+        return await FusedCodecPipeline._execute_read(self, batch_info, out, drop_axes)
+
+    async def _read_mixed(self, batch: Sequence[_GroupedRead]) -> tuple[GetResult, ...]:
+        """Keep adjacent getters with the same I/O capabilities together."""
+        results: list[GetResult] = []
+        start = 0
+        while start < len(batch):
+            # Recheck the next store after each await. Its capabilities can change.
+            sync = _use_sync_read(self, batch[start][0])
+            stop = start + 1
+            while stop < len(batch) and _use_sync_read(self, batch[stop][0]) == sync:
+                stop += 1
+            results.extend(await self._execute_read(batch[start:stop], None))
+            start = stop
+        return tuple(results)
+
+    async def _execute_read(
+        self,
+        batch_info: Iterable[_ReadItem],
+        out: NDBuffer | None,
+        drop_axes: tuple[int, ...] = (),
+    ) -> tuple[GetResult, ...]:
         batch = list(batch_info)
         if not batch:
             return ()
 
-        # Fast path: sync transform plus synchronous IO. For StorePath the gate
-        # is the STORE's sync-IO capability (`_store_supports_sync_io`) (StorePath always has a
-        # get_sync method, but it only works when its store implements the full
-        # sync surface); for other byte getters (e.g. the sharding codec's
-        # in-memory _ShardingByteGetter) the SyncByteGetter protocol is the
-        # gate.
-        from zarr.abc.store import SyncByteGetter, _store_supports_sync_io
-        from zarr.storage._common import StorePath
-
-        first_bg = batch[0][0]
-        if self.sync_transform is not None and (
-            (isinstance(first_bg, StorePath) and _store_supports_sync_io(first_bg.store))
-            or (not isinstance(first_bg, StorePath) and isinstance(first_bg, SyncByteGetter))
-        ):
+        if _use_sync_read(self, batch[0][0]):
             # One thread hop for the WHOLE batch — not per chunk, so the fused
             # design's win over per-chunk async scheduling is preserved. Running
             # read_sync inline here would block the event loop for the duration
             # of the batch's IO+compute; every sync-API call from every user
             # thread shares this one loop, so inline execution serializes
             # concurrent callers behind each other's codec compute.
+            read_sync: Callable[..., tuple[GetResult, ...]] = (
+                self.__read_sync if out is None else self.read_sync
+            )
             return await asyncio.to_thread(
-                self.read_sync, batch, out, drop_axes, max_workers=_resolve_max_workers()
+                read_sync,
+                batch,
+                out,
+                drop_axes,
+                max_workers=_resolve_max_workers(),
             )
 
-        # Non-sync store (e.g. ZipStore): can't use the sync fast path. But if the
-        # array-bytes codec supports partial decoding (sharding), still route
-        # through the async partial-decode path — it fetches only the needed
-        # inner-chunk byte ranges (coalesced via get_ranges), matching
-        # BatchedCodecPipeline. Without this, the whole-shard _async_read_fallback
-        # below would over-read and diverge from the batched pipeline's IO.
         codec = self.array_bytes_codec
-        if self.supports_partial_decode and isinstance(codec, ArrayBytesCodecPartialDecodeMixin):
-            chunk_array_batch = await codec.decode_partial(
-                [
-                    (byte_getter, chunk_selection, chunk_spec)
-                    for byte_getter, chunk_spec, chunk_selection, *_ in batch
-                ]
-            )
-            results: list[GetResult] = []
-            for chunk_array, (_, chunk_spec, _, out_selection, _) in zip(
-                chunk_array_batch, batch, strict=False
-            ):
-                if chunk_array is not None:
-                    if drop_axes:
-                        chunk_array = chunk_array.squeeze(axis=drop_axes)
-                    out[out_selection] = chunk_array
-                    results.append(GetResult(status="present"))
-                else:
-                    out[out_selection] = fill_value_or_default(chunk_spec)
-                    results.append(GetResult(status="missing"))
-            return tuple(results)
+        partial = self.supports_partial_decode
 
-        return await _async_read_fallback(self, batch, out, drop_axes)
+        async def read_batch(group: list[_ReadItem]) -> tuple[GetResult, ...]:
+            if partial and isinstance(codec, ArrayBytesCodecPartialDecodeMixin):
+                chunks = await codec.decode_partial(
+                    [(getter, selection, spec) for getter, spec, selection, *_ in group]
+                )
+                return _scatter_partial(chunks, group, out, drop_axes)
+            return await _async_read_fallback(self, group, out, drop_axes)
+
+        # Full sync transforms already overlap fetches with threaded decoding.
+        if out is not None or (not partial and self.sync_transform is not None):
+            return await read_batch(batch)
+
+        async def read_one(item: _ReadItem) -> GetResult:
+            return (await read_batch([item]))[0]
+
+        return await _map_reads(batch, read_one, config.get("async.concurrency"))
 
     async def write(
         self,
@@ -1426,3 +1650,4 @@ class FusedCodecPipeline(CodecPipeline):
 
 
 register_pipeline(FusedCodecPipeline)
+register_read_many(FusedCodecPipeline)
