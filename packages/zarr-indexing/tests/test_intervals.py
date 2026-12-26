@@ -398,6 +398,15 @@ def test_interval_reuse_depends_on_selected_points(width: int, interleaved: bool
     assert next(iter(partition)).chunk_transform.output[1] is not maps[0]
 
 
+@pytest.mark.parametrize("step", [-2, -1, 2])
+@pytest.mark.usefixtures("no_full_list")
+def test_single_run_on_strided_view_stays_affine(step: int) -> None:
+    source = np.arange(40)
+    view = LazyArray.from_numpy(source).with_parts((8,))[::step]
+    selected = view.oindex[Intervals([3, 8], [8, 15])]
+    np.testing.assert_array_equal(selected.result(), source[::step][3:15])
+
+
 def test_strided_view_falls_back_to_the_index_list() -> None:
     source = np.arange(40)
     view = LazyArray.from_numpy(source).with_parts((8,))[::2].oindex[Intervals([3, 0], [6, 2])]
