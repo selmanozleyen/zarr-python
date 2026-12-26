@@ -213,10 +213,10 @@ class VaryingDimension:
     """Derived: the number of declared edges; exceeds `nchunks` when trailing cells are empty."""
 
     def __init__(self, edges: Sequence[int], extent: int) -> None:
-        edges_tuple = tuple(edges)
+        edges_tuple = tuple(map(operator.index, edges))
         if not edges_tuple:
             raise ValueError("VaryingDimension edges must not be empty")
-        if any(edge <= 0 for edge in edges_tuple):
+        if min(edges_tuple) <= 0:
             raise ValueError(f"All edge lengths must be > 0, got {edges_tuple}")
         cumulative = tuple(itertools.accumulate(edges_tuple))
         if extent < 0:
@@ -266,7 +266,12 @@ class VaryingDimension:
         Raises `IndexError` if any index lies outside `[0, extent)`.
         """
         arr = _bounded_indices(indices, self.extent)
-        return np.searchsorted(self.cumulative, arr, side="right")
+        # A boundary beyond intp can make NumPy compare large indices as floats.
+        # No representable coordinate can reach those trailing boundaries.
+        ends = self.cumulative
+        if ends[-1] > np.iinfo(np.intp).max:
+            ends = ends[: bisect.bisect_right(ends, np.iinfo(np.intp).max)]
+        return np.searchsorted(ends, arr, side="right")
 
     def with_extent(self, new_extent: int) -> VaryingDimension:
         """Return a copy with the same edges re-clipped to `new_extent`.
