@@ -321,30 +321,255 @@ async def test_read_many_outputs_and_statuses(pipeline_class: str, read_only: bo
     assert await read_many(pipeline, []) == ()
 
 
-@pytest.mark.parametrize(("starts", "reads"), [([0, 64, 0, 64], 2), ([0, 32, 16], 1)])
+@pytest.mark.parametrize("async_only", [True, False])
+@pytest.mark.parametrize(
+    ("shards", "starts", "length", "gets"),
+    [
+        ((128,), [0, 64, 0, 64], 16, 4),  # no reads across untouched inner chunks
+        ((128,), [0, 32, 16], 16, 2),  # touching spans
+        ((128,), [12, 1, 12], 2, 2),  # one index and one payload in inner chunk 0
+        ((128,), [17, 1], 2, 4),  # separate inner chunks
+        # Each pair crosses a boundary. Packing across every gap would
+        # retain the entire shard, even with one worker.
+        ((128,), [15, 31, 47, 63, 79, 95, 111], 2, 14),
+        # Once a gap is packed, adjacent extensions must obey the same bound.
+        ((128,), [0, 15, 17, 19, 21, 23, 25, 27, 29, 31], 2, 4),
+        (None, [12, 1], 2, 2),  # the bytes codec keeps disjoint ranges separate
+    ],
+)
 async def test_read_many_partial_order(
-    pipeline_class: str, starts: list[int], reads: int, monkeypatch: pytest.MonkeyPatch
+    pipeline_class: str,
+    async_only: bool,
+    shards: tuple[int, ...] | None,
+    starts: list[int],
+    length: int,
+    gets: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from unittest.mock import patch
+
     data = np.arange(128, dtype="i4")
-    a = zarr.create_array({}, data=data, chunks=(16,), shards=(128,), compressors=None)
-    keys = [slice(i, i + 16) for i in starts]
+    a = zarr.create_array({}, data=data, chunks=(16,), shards=shards, compressors=None)
+    keys = [slice(i, i + length) for i in starts]
     requests = _requests(a, keys)
-    calls = 0
     store = a.store
-    get = store.get
-
-    async def count(*args: Any, **kwargs: Any) -> Any:
-        nonlocal calls
-        calls += 1
-        return await get(*args, **kwargs)
-
-    monkeypatch.setattr(store, "_supports_sync_io", False, raising=False)
-    monkeypatch.setattr(store, "get", count)
-    results = await read_many(a.async_array.codec_pipeline, requests)
-    assert calls == 2 * reads  # One index and one data request per disjoint range.
+    assert isinstance(store, MemoryStore)
+    if async_only:
+        monkeypatch.setattr(store, "_supports_sync_io", False, raising=False)
+    with (
+        patch.object(store, "get", wraps=store.get) as get,
+        patch.object(store, "get_sync", wraps=store.get_sync) as get_sync,
+    ):
+        results = await read_many(a.async_array.codec_pipeline, requests)
+    assert get.call_count + get_sync.call_count == gets
     assert results is not None
     for req, key, result in zip(requests, keys, results, strict=True):
         assert result == ({"status": "present"},)
+        np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
+
+
+@pytest.mark.parametrize("async_only", [True, False])
+@pytest.mark.parametrize("width", [2, 8])
+async def test_read_many_packs_unique_rows(
+    pipeline_class: str, async_only: bool, width: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import patch
+
+    from zarr.codecs import ZstdCodec
+
+    data = np.arange(64 * 8, dtype="i4").reshape(64, 8)
+    data[16:32, :2] = -1
+    a = zarr.create_array(
+        {}, data=data, chunks=(16, width), shards=(64, 8), compressors=[ZstdCodec()], fill_value=-1
+    )
+    if async_only:
+        monkeypatch.setattr(a.store, "_supports_sync_io", False, raising=False)
+    # Three unique runs, with overlap, duplicates, a boundary and a missing inner chunk.
+    keys = [slice(i, j) for i, j in [(30, 32), (0, 3), (14, 18), (1, 4), (30, 32)]]
+    requests = _requests(a, keys)
+    buffer = default_buffer_prototype().nd_buffer
+    with (
+        patch.object(buffer, "empty", wraps=buffer.empty) as allocate,
+        patch.object(
+            ZstdCodec, "_decode_sync", autospec=True, side_effect=ZstdCodec._decode_sync
+        ) as decode,
+    ):
+        results = await read_many(a.async_array.codec_pipeline, requests)
+    assert decode.call_count == (7 if width == 2 else 2)
+    assert [call.kwargs["shape"] for call in allocate.call_args_list] == [(10, 8)]
+    assert results is not None
+    for req, key, result in zip(requests, keys, results, strict=True):
+        assert result == ({"status": "present"},)
+        np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
+
+
+async def test_packed_rows_share_one_plan_across_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    from zarr.core.chunk_utils import _ReadTargets
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+
+    data = np.arange(64 * 8).reshape(64, 8)
+    a = zarr.create_array({}, data=data, chunks=(64, 1), shards=(64, 8), compressors=None)
+    keys = [slice(i, i + 1) for i in range(0, 64, 2)]
+    requests = _requests(a, keys)
+    execute = BatchedCodecPipeline._execute_read
+    plans: list[object] = []
+
+    async def record(self: Any, batch: Any, out: Any, *args: Any) -> Any:
+        items = list(batch)
+        for _, _, _, target, _ in items:
+            if isinstance(target, _ReadTargets) and target.rows is None:
+                assert len(target.placements) == 1
+                plans.append(target.placements[0][1])
+        return await execute(self, items, out, *args)
+
+    monkeypatch.setattr(BatchedCodecPipeline, "_execute_read", record)
+    await read_many(a.async_array.codec_pipeline, requests)
+    assert len(plans) == 8
+    assert all(plan is plans[0] for plan in plans)
+    for req, key in zip(requests, keys, strict=True):
+        np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
+
+
+@pytest.mark.parametrize("shards", [None, (32,)])
+async def test_registered_subclass_retains_partial_override(shards: tuple[int, ...] | None) -> None:
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+    from zarr.core.metadata.v3 import ArrayV3Metadata
+
+    calls: list[object] = []
+
+    class Custom(BatchedCodecPipeline):
+        async def read_many(self, requests: Sequence[ReadRequest]) -> Any:
+            return await super().read_many(requests)
+
+        async def decode_partial_batch(self, batch_info: Any) -> Any:
+            batch = list(batch_info)
+            calls.extend(selection for _, selection, _ in batch)
+            return await super().decode_partial_batch(batch)
+
+    register_read_many(Custom)
+    a = zarr.create_array({}, data=np.arange(32), chunks=(16,), shards=shards, compressors=None)
+    requests = _requests(a, [slice(1, 3), slice(14, 16)])
+    assert isinstance(a.metadata, ArrayV3Metadata)
+    await read_many(Custom.from_codecs(a.metadata.codecs), requests)
+    assert len(calls) == 2
+    assert all(isinstance(s, tuple) for s in calls)
+
+
+async def test_read_many_sharding_subclass_receives_normal_selections() -> None:
+    from zarr.codecs import ShardingCodec
+
+    class Custom(ShardingCodec):
+        async def _decode_partial_single(
+            self, byte_getter: Any, selection: Any, shard_spec: Any
+        ) -> Any:
+            assert isinstance(selection, tuple)
+            return await super()._decode_partial_single(byte_getter, selection, shard_spec)
+
+    with zarr_config.set({"codec_pipeline.path": pipeline_paths[0]}):
+        a = zarr.create_array(
+            {},
+            data=np.arange(32),
+            chunks=(32,),
+            compressors=None,
+            serializer=Custom(chunk_shape=(16,), codecs=[BytesCodec()]),
+        )
+        requests = _requests(a, [slice(1, 3), slice(14, 16)])
+        await read_many(a.async_array.codec_pipeline, requests)
+        np.testing.assert_array_equal(requests[0].out.as_numpy_array(), [1, 2])
+        np.testing.assert_array_equal(requests[1].out.as_numpy_array(), [14, 15])
+
+
+async def test_read_many_custom_partial_decoder_skips_gap() -> None:
+    from zarr.codecs import ShardingCodec
+
+    sizes = []
+
+    class CopyingBytes(BytesCodec):
+        async def _decode_partial_single(
+            self, byte_getter: Any, selection: Any, chunk_spec: Any
+        ) -> Any:
+            result = await super()._decode_partial_single(byte_getter, selection, chunk_spec)
+            assert result is not None
+            sizes.append(result.shape)
+            return result.copy()
+
+    with zarr_config.set({"codec_pipeline.path": pipeline_paths[0]}):
+        a = zarr.create_array(
+            {},
+            data=np.arange(32),
+            chunks=(32,),
+            compressors=None,
+            serializer=ShardingCodec(chunk_shape=(16,), codecs=[CopyingBytes()]),
+        )
+        requests = _requests(a, [slice(0, 1), slice(15, 16)])
+        await read_many(a.async_array.codec_pipeline, requests)
+        assert sizes == [(1,), (1,)]
+        np.testing.assert_array_equal(requests[0].out.as_numpy_array(), [0])
+        np.testing.assert_array_equal(requests[1].out.as_numpy_array(), [15])
+
+
+async def test_read_many_nested_shard_skips_gap() -> None:
+    from unittest.mock import patch
+
+    from zarr.codecs import ShardingCodec, ZstdCodec
+
+    inner = ShardingCodec(chunk_shape=(4,), codecs=[BytesCodec(), ZstdCodec()])
+    data = np.arange(256, dtype="i4")
+    with zarr_config.set({"codec_pipeline.path": pipeline_paths[0]}):
+        a = zarr.create_array(
+            {},
+            data=data,
+            chunks=(256,),
+            compressors=None,
+            serializer=ShardingCodec(chunk_shape=(128,), codecs=[inner]),
+        )
+        keys = [slice(0, 1), slice(127, 128)]
+        requests = _requests(a, keys)
+        with patch.object(
+            ZstdCodec, "_decode_sync", autospec=True, side_effect=ZstdCodec._decode_sync
+        ) as decode:
+            await read_many(a.async_array.codec_pipeline, requests)
+        assert decode.call_count == 2
+        for req, key in zip(requests, keys, strict=True):
+            np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
+
+
+@pytest.mark.parametrize("during_io", [False, True])
+async def test_read_many_custom_inner_pipeline(
+    monkeypatch: pytest.MonkeyPatch, during_io: bool
+) -> None:
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+
+    data = np.arange(32, dtype="i4")
+    a = zarr.create_array({}, data=data, chunks=(16,), shards=(32,), compressors=None)
+    keys = [slice(1, 3), slice(14, 16)]
+    requests = _requests(a, keys)
+    calls: list[object] = []
+
+    class Custom(BatchedCodecPipeline):
+        async def read(self, batch_info: Any, out: Any, drop_axes: tuple[int, ...] = ()) -> Any:
+            batch = list(batch_info)
+            calls.extend(dst for _, _, _, dst, _ in batch)
+            return await super().read(batch, out, drop_axes)
+
+    def switch_pipeline() -> None:
+        monkeypatch.setattr("zarr.codecs.sharding.get_pipeline_class", lambda: Custom)
+
+    if during_io:
+        get = a.store.get
+
+        async def switch_on_read(*args: Any, **kwargs: Any) -> Any:
+            switch_pipeline()
+            return await get(*args, **kwargs)
+
+        monkeypatch.setattr(a.store, "get", switch_on_read)
+    else:
+        switch_pipeline()
+    await read_many(a.async_array.codec_pipeline, requests)
+    if not during_io:
+        assert calls
+    assert all(isinstance(dst, tuple) for dst in calls)
+    for req, key in zip(requests, keys, strict=True):
         np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
 
 
@@ -550,6 +775,26 @@ async def test_batched_failure_stops_other_groups_before_cleanup(
         assert len(calls) <= 4
 
 
+async def test_shard_packing_respects_instance_decoder(
+    pipeline_class: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    data = np.arange(32)
+    a = zarr.create_array({}, data=data, chunks=(16,), shards=(32,), compressors=None)
+    monkeypatch.setattr(a.store, "_supports_sync_io", False, raising=False)
+    pipeline: Any = a.async_array.codec_pipeline
+    codec: Any = pipeline.array_bytes_codec
+    wrapped = AsyncMock(wraps=codec.decode_partial)
+    object.__setattr__(codec, "decode_partial", wrapped)
+    keys = [slice(1, 3), slice(14, 16)]
+    requests = _requests(a, keys)
+    await read_many(pipeline, requests)
+    assert wrapped.await_count == 2
+    for request, key in zip(requests, keys, strict=True):
+        np.testing.assert_array_equal(request.out.as_numpy_array(), data[key])
+
+
 @pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
 @pytest.mark.parametrize("compressed", [False, True])
 @pytest.mark.parametrize("batch_size", [1, 4])
@@ -652,6 +897,55 @@ async def test_read_many_cancel_during_copy(
             release.set()
 
 
+async def test_read_many_sparse_swapped_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    data = np.arange(256, dtype="i4")
+    codec = BytesCodec(endian="big" if sys.byteorder == "little" else "little")
+    with zarr_config.set({"codec_pipeline.path": pipeline_paths[0]}):
+        a = zarr.create_array(
+            {}, data=data, chunks=(128,), shards=(256,), serializer=codec, compressors=None
+        )
+        keys = [slice(0, 1), slice(127, 128)]
+        requests = _requests(a, keys)
+        conversions = []
+        buffer = default_buffer_prototype().nd_buffer
+        original = buffer.astype
+
+        def track(self: Any, *args: Any, **kwargs: Any) -> Any:
+            conversions.append(self.shape)
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(buffer, "astype", track)
+        await read_many(a.async_array.codec_pipeline, requests)
+        assert (128,) not in conversions
+        for req, key in zip(requests, keys, strict=True):
+            np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
+
+
+async def test_read_many_custom_pipeline_still_merges_touching_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import patch
+
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+
+    class Custom(BatchedCodecPipeline):
+        pass
+
+    with zarr_config.set({"codec_pipeline.path": pipeline_paths[0]}):
+        data = np.arange(64, dtype="i4")
+        a = zarr.create_array({}, data=data, chunks=(64,), compressors=None)
+        keys = [slice(0, 18), slice(16, 28), slice(28, 38)]
+        reqs = _requests(a, keys)
+        monkeypatch.setattr("zarr.codecs.sharding.get_pipeline_class", lambda: Custom)
+        with patch.object(a.store, "get", wraps=a.store.get) as read:
+            await read_many(a.async_array.codec_pipeline, reqs)
+        assert read.call_count == 1
+        for req, key in zip(reqs, keys, strict=True):
+            np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
+
+
 async def test_read_many_async_store(pipeline_class: str, monkeypatch: pytest.MonkeyPatch) -> None:
     data = np.arange(12, dtype="i4")
     data[4:8] = 0
@@ -720,17 +1014,26 @@ async def test_read_many_repeated_indices(pipeline_class: str) -> None:
         np.testing.assert_array_equal(request.out.as_numpy_array(), data[repeated])
 
 
-@pytest.mark.parametrize("cancel", [True, False])
+@pytest.mark.parametrize(("cancel", "custom_inner"), [(True, False), (False, False), (True, True)])
 async def test_read_many_no_late_writes(
-    pipeline_class: str, cancel: bool, monkeypatch: pytest.MonkeyPatch
+    pipeline_class: str, cancel: bool, custom_inner: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import threading
 
-    a = zarr.create_array({}, data=np.arange(2), chunks=(1,), compressors=None)
+    a = zarr.create_array(
+        {}, data=np.arange(2), chunks=(1,), shards=(2,) if custom_inner else None, compressors=None
+    )
     requests = _requests(a, [slice(0, 1), slice(1, 2)])
     for req in requests:
         req.out.as_numpy_array()[:] = -1
-    if cancel:
+    if custom_inner:
+        from zarr.core.codec_pipeline import BatchedCodecPipeline
+
+        class Custom(BatchedCodecPipeline):
+            pass
+
+        monkeypatch.setattr("zarr.codecs.sharding.get_pipeline_class", lambda: Custom)
+    elif cancel:
         from zarr.storage._common import StorePath
 
         class CustomPath(StorePath):
