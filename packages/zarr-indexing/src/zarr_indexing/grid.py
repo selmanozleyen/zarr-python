@@ -213,10 +213,10 @@ class VaryingDimension:
     """Derived: the number of declared edges; exceeds `nchunks` when trailing cells are empty."""
 
     def __init__(self, edges: Sequence[int], extent: int) -> None:
-        edges_tuple = tuple(edges)
+        edges_tuple = tuple(map(operator.index, edges))
         if not edges_tuple:
             raise ValueError("VaryingDimension edges must not be empty")
-        if any(edge <= 0 for edge in edges_tuple):
+        if min(edges_tuple) <= 0:
             raise ValueError(f"All edge lengths must be > 0, got {edges_tuple}")
         cumulative = tuple(itertools.accumulate(edges_tuple))
         if extent < 0:

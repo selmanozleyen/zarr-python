@@ -2623,9 +2623,12 @@ def test_dask_is_only_required_for_tokenization(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.skipif(np.iinfo(np.intp).bits < 64, reason="requires 64-bit coordinates")
-def test_varying_dimension_oversized_trailing_edge() -> None:
+@pytest.mark.parametrize("integer", [int, np.int64, np.uint64])
+def test_varying_dimension_oversized_trailing_edge(integer: type[int]) -> None:
     start = 2**53
-    grid = VaryingDimension([start - 2, 3, 5, 2**63 - start - 6], extent=start + 6)
+    edges = [integer(n) for n in (start - 2, 3, 5, 2**63 - start - 6)]
+    grid = VaryingDimension(edges, extent=start + 6)
     indices = np.arange(start, start + 3, dtype=np.intp)
     expected = [grid.index_to_chunk(int(i)) for i in indices]
+    assert expected == [1, 2, 2]
     np.testing.assert_array_equal(grid.indices_to_chunks(indices), expected)
