@@ -1692,6 +1692,11 @@ def _apply_oindex(transform: IndexTransform, selection: Any) -> IndexTransform:
                 # ConstantMap it equals; its length-1 axis stays in the domain.
                 selected = dim_array[d]
                 if isinstance(selected, Intervals):
+                    # A single run remains affine even on a reversed or strided axis.
+                    if m.stride != 1 and selected.size > 1 and selected.lo.size == 1:
+                        start = m.offset + m.stride * int(selected.lo[0])
+                        new_output.append(DimensionMap(new_axis, start, m.stride))
+                        continue
                     if selected.size > 1:
                         new_output.append(
                             IntervalArrayMap(selected, new_axis, new_dim_idx, m.offset, m.stride)
