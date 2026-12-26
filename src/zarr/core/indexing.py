@@ -33,6 +33,7 @@ from zarr.errors import (
 )
 
 if TYPE_CHECKING:
+    from zarr.abc.codec import CodecPipeline
     from zarr.core.array import AsyncArray
     from zarr.core.buffer import NDArrayLikeOrScalar
     from zarr.core.chunk_grids import ChunkGrid, DimensionGrid
@@ -51,7 +52,38 @@ Selection = BasicSelection | CoordinateSelection | MaskSelection | OrthogonalSel
 CoordinateSelectionNormalized = tuple[npt.NDArray[np.intp], ...]
 SelectionNormalized = tuple[Selector, ...] | ArrayOfIntOrBool
 SelectionWithFields = Selection | str | Sequence[str]
-SelectorTuple = tuple[Selector, ...] | npt.NDArray[np.intp] | slice
+
+
+@dataclass(slots=True)
+class _RowRuns:
+    """Disjoint, sorted runs of complete rows and offsets in the packed result."""
+
+    spans: list[tuple[int, int, int]]
+    size: int
+    # Keep private targets on the pipeline selected before any I/O.
+    pipeline_class: type[CodecPipeline] | None
+
+    def add(self, span: slice) -> None:
+        start, stop, offset = self.spans[-1]
+        if span.start > stop:
+            self.spans.append((span.start, span.stop, self.size))
+            self.size += span.stop - span.start
+        else:
+            self.spans[-1] = (start, span.stop, offset)
+            self.size += span.stop - stop
+
+
+@dataclass(slots=True)
+class _RowTargets:
+    """Map a chunk's selected rows into the packed result."""
+
+    runs: _RowRuns
+    start: int
+    stop: int
+    trailing: tuple[slice, ...]
+
+
+SelectorTuple = tuple[Selector, ...] | npt.NDArray[np.intp] | slice | _RowRuns | _RowTargets
 Fields = str | list[str] | tuple[str, ...]
 
 
@@ -543,7 +575,7 @@ class ChunkProjection(NamedTuple):
 
     chunk_coords: tuple[int, ...]
     chunk_selection: tuple[Selector, ...] | npt.NDArray[np.intp]
-    out_selection: tuple[Selector, ...] | npt.NDArray[np.intp] | slice
+    out_selection: tuple[Selector, ...] | npt.NDArray[np.intp] | slice | _RowTargets
     is_complete_chunk: bool
 
 

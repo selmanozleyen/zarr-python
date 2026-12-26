@@ -256,6 +256,10 @@ Codec = ArrayArrayCodec | ArrayBytesCodec | BytesBytesCodec
 class ArrayBytesCodecPartialDecodeMixin:
     """Mixin for array-to-bytes codecs that implement partial decoding."""
 
+    def _can_pack_rows(self, group: slice, span: slice, spec: ArraySpec) -> bool:
+        """Whether a packed group of complete rows can include the next span."""
+        return False
+
     async def _decode_partial_single(
         self, byte_getter: ByteGetter, selection: SelectorTuple, chunk_spec: ArraySpec
     ) -> NDBuffer | None:

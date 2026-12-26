@@ -33,8 +33,9 @@ from zarr.core.chunk_utils import (
 )
 from zarr.core.common import concurrent_iter, concurrent_map
 from zarr.core.config import config
+from zarr.core.indexing import _RowRuns
 from zarr.errors import ZarrUserWarning
-from zarr.registry import register_pipeline
+from zarr.registry import get_pipeline_class, register_pipeline
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
@@ -671,7 +672,7 @@ class AsyncChunkTransform:
 
 
 def _row_span(selection: SelectorTuple, shape: tuple[int, ...]) -> slice | None:
-    """A contiguous run of complete rows. Combining these introduces no gaps."""
+    """A contiguous run of complete rows. The first axis is normalized."""
     if not isinstance(selection, tuple) or not selection or len(selection) != len(shape):
         return None
     first = selection[0]
@@ -690,11 +691,14 @@ type _GroupedRead = tuple[ByteGetter, ArraySpec, SelectorTuple, _ReadTargets, bo
 
 
 def _plan_reads(
-    requests: Sequence[ReadRequest], *, partial: bool
+    requests: Sequence[ReadRequest], *, partial: ArrayBytesCodecPartialDecodeMixin | None
 ) -> tuple[list[_GroupedRead], list[list[int]], bool]:
-    """Group compatible chunks, merging only touching or overlapping full rows."""
+    """Group compatible chunks, letting partial codecs decide which row spans to merge."""
     from zarr.storage._common import StorePath
 
+    # Only built-in inner pipelines understand packed row destinations.
+    inner = get_pipeline_class() if partial is not None else None
+    pack_rows = inner in (BatchedCodecPipeline, FusedCodecPipeline)
     order = [[0] * len(req.batch_info) for req in requests]
     groups: dict[object, list[tuple[int, int, slice | None]]] = {}
     store = None
@@ -707,8 +711,8 @@ def _plan_reads(
                 groups[object()] = [(i, j, None)]
                 continue
             store = getter.store
-            span = _row_span(selection, spec.shape) if partial else None
-            key = (getter.path, spec, selection if partial and span is None else None)
+            span = _row_span(selection, spec.shape) if partial is not None else None
+            key = (getter.path, spec, selection if partial is not None and span is None else None)
             try:
                 groups.setdefault(key, []).append((i, j, span))
             except TypeError:
@@ -719,21 +723,37 @@ def _plan_reads(
         if len(parts) > 1 and parts[0][2] is not None:
             parts.sort(key=lambda part: part[2].start if part[2] is not None else 0)
         rows = None
+        runs = None
         for pos, (i, j, span) in enumerate(parts):
             items, out, axes = requests[i]
             getter, spec, selection, destination, complete = items[j]
-            if pos == 0 or (span is not None and rows is not None and span.start > rows.stop):
+            if pos == 0 or (
+                span is not None
+                and rows is not None
+                and (span.start > rows.stop or (runs is not None and span.stop > rows.stop))
+                and not (
+                    pack_rows and partial is not None and partial._can_pack_rows(rows, span, spec)
+                )
+            ):
                 rows = span
-                crop = selection if partial else (Ellipsis,)
+                runs = None
+                crop = selection if partial is not None else (Ellipsis,)
                 batch.append((getter, spec, crop, _ReadTargets(), complete))
             elif span is not None and rows is not None and span.stop > rows.stop:
+                if runs is None and span.start > rows.stop:
+                    runs = _RowRuns([(rows.start, rows.stop, 0)], rows.stop - rows.start, inner)
                 rows = slice(rows.start, span.stop)
-                crop = (rows,) + (slice(None),) * (len(spec.shape) - 1)
+                if runs is not None:
+                    runs.add(span)
+                    crop = runs
+                else:
+                    crop = (rows,) + (slice(None),) * (len(spec.shape) - 1)
                 batch[-1] = (getter, spec, crop, batch[-1][3], False)
 
-            relative: SelectorTuple | None = None if partial else selection
+            relative: SelectorTuple | None = None if partial is not None else selection
             if span is not None and rows is not None:
-                relative = slice(span.start - rows.start, span.stop - rows.start)
+                offset = rows.start if runs is None else rows.stop - runs.size
+                relative = slice(span.start - offset, span.stop - offset)
             batch[-1][3].placements.append((out, relative, destination, axes))
             order[i][j] = len(batch) - 1
     return batch, order, compatible
@@ -779,7 +799,13 @@ class _BuiltinPipeline(CodecPipeline):
         # A subclass may customize read, read_batch or read_sync.
         if type(self) is not BatchedCodecPipeline and type(self) is not FusedCodecPipeline:
             return await super().read_many(requests)
-        batch, order, compatible = _plan_reads(requests, partial=self.supports_partial_decode)
+        codec = self.array_bytes_codec
+        partial = (
+            codec
+            if self.supports_partial_decode and isinstance(codec, ArrayBytesCodecPartialDecodeMixin)
+            else None
+        )
+        batch, order, compatible = _plan_reads(requests, partial=partial)
         if not batch:
             return tuple(() for _ in requests)
 

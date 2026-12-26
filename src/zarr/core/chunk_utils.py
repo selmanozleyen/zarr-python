@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from zarr.abc.codec import GetResult, SupportsSyncCodec, _codec_supports_sync
-from zarr.core.indexing import is_scalar
+from zarr.core.indexing import _RowTargets, is_scalar
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -150,6 +151,24 @@ def scatter_chunk(
         return GetResult(status="missing" if selected is None else "present")
     if out is None:
         raise TypeError("A single placement requires an output buffer")
+    if isinstance(out_selection, _RowTargets):
+        spans = out_selection.runs.spans
+        lo, hi = out_selection.start, out_selection.stop
+        i = bisect_right(spans, lo, key=lambda span: span[1])
+        values = selected.as_ndarray_like() if selected is not None else None
+        while i < len(spans) and spans[i][0] < hi:
+            start, stop, offset = spans[i]
+            offset -= start
+            start = max(start, lo)
+            stop = min(stop, hi)
+            dst = (slice(offset + start, offset + stop), *out_selection.trailing)
+            out[dst] = (
+                fill_value_or_default(chunk_spec)
+                if values is None
+                else values[start - lo : stop - lo]
+            )
+            i += 1
+        return GetResult(status="missing" if selected is None else "present")
     if selected is None:
         out[out_selection] = fill_value_or_default(chunk_spec)
         return GetResult(status="missing")
