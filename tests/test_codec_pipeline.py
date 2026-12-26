@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -31,6 +32,25 @@ def _enable_rectilinear_chunks() -> Generator[None]:
     """Enable rectilinear chunks for all tests in this module."""
     with zarr_config.set({"array.rectilinear_chunks": True}):
         yield
+
+
+async def test_single_partial_decode_yields_before_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A single inline read must still allow pending cancellation to run."""
+    a = zarr.create_array({}, data=np.arange(4), chunks=(4,), compressors=None)
+    arr = a.async_array
+    codec = BytesCodec()
+    prototype = default_buffer_prototype()
+    spec = _get_chunk_spec(arr.metadata, arr._chunk_grid, (0,), arr.config, prototype)
+    getter = arr.store_path / arr.metadata.encode_chunk_key((0,))
+
+    async def unexpected_get(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("read started after cancellation")
+
+    monkeypatch.setattr(a.store, "get", unexpected_get)
+    task = asyncio.create_task(codec.decode_partial([(getter, (slice(1, 3),), spec)]))
+    asyncio.get_running_loop().call_soon(task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 pipeline_paths = [

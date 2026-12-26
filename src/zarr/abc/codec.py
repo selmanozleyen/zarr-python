@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from abc import abstractmethod
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, runtime_checkable
@@ -271,8 +272,13 @@ class ArrayBytesCodecPartialDecodeMixin:
         -------
         Iterable[NDBuffer | None]
         """
+        batch = list(batch_info)
+        if len(batch) == 1:
+            # Keep a cancellation point even when the store completes inline.
+            await asyncio.sleep(0)
+            return [await self._decode_partial_single(*batch[0])]
         return await concurrent_map(
-            list(batch_info),
+            batch,
             self._decode_partial_single,
             config.get("async.concurrency"),
         )
