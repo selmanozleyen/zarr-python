@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -86,12 +88,33 @@ def chunk_is_empty(chunk_array: NDBuffer, chunk_spec: ArraySpec) -> bool:
     )
 
 
+@dataclass(slots=True)
+class _ReadTargets:
+    """Disjoint placements for one decode, revocable if a worker outlives its caller."""
+
+    placements: list[tuple[NDBuffer, SelectorTuple | None, SelectorTuple, tuple[int, ...]]] = field(
+        default_factory=list
+    )
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    copying: bool = False
+    waiter: asyncio.Future[None] | None = None
+
+    def revoke(self) -> asyncio.Future[None] | None:
+        """Prevent future copies and notify the loop if one is in progress."""
+        with self.lock:
+            self.placements = []
+            if self.copying:
+                self.waiter = asyncio.get_running_loop().create_future()
+            return self.waiter
+
+
 def scatter_chunk(
     selected: NDBuffer | None,
-    out: NDBuffer,
+    out: NDBuffer | None,
     *,
     chunk_spec: ArraySpec,
-    out_selection: SelectorTuple,
+    out_selection: SelectorTuple | _ReadTargets,
     drop_axes: tuple[int, ...],
 ) -> GetResult:
     """Scatter one chunk's (already-selected) decoded region into ``out``.
@@ -104,6 +127,30 @@ def scatter_chunk(
     discards the nested read's statuses; only top-level statuses reach the
     array layer).
     """
+    if isinstance(out_selection, _ReadTargets):
+        # Consume the result while it is valid. A codec can reuse its scratch
+        # buffer as soon as the caller requests the next item.
+        with out_selection.lock:
+            placements = out_selection.placements
+            out_selection.copying = True
+        try:
+            for target, selection, destination, axes in placements:
+                scatter_chunk(
+                    selected if selection is None or selected is None else selected[selection],
+                    target,
+                    chunk_spec=chunk_spec,
+                    out_selection=destination,
+                    drop_axes=axes,
+                )
+        finally:
+            with out_selection.lock:
+                out_selection.copying = False
+                waiter = out_selection.waiter
+            if waiter is not None:
+                waiter.get_loop().call_soon_threadsafe(waiter.set_result, None)
+        return GetResult(status="missing" if selected is None else "present")
+    if out is None:
+        raise TypeError("A single placement requires an output buffer")
     if selected is None:
         out[out_selection] = fill_value_or_default(chunk_spec)
         return GetResult(status="missing")
@@ -193,11 +240,11 @@ def merge_and_encode_chunk(
 
 def decode_and_scatter_chunk(
     chunk_bytes: Buffer | None,
-    out: NDBuffer,
+    out: NDBuffer | None,
     *,
     chunk_spec: ArraySpec,
     chunk_selection: SelectorTuple,
-    out_selection: SelectorTuple,
+    out_selection: SelectorTuple | _ReadTargets,
     drop_axes: tuple[int, ...],
     decode: Callable[[Buffer, ArraySpec], NDBuffer],
 ) -> GetResult:
