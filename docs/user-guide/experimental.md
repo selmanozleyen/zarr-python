@@ -117,6 +117,10 @@ returning. Subclasses and custom pipelines using the sequential fallback inherit
 the cancellation behavior of their own `read`. If it leaves background writes
 running, wait for them to finish before reusing the buffers.
 
+The built-in implementations always return statuses. Subclasses overriding
+their methods should preserve this guarantee. A worker can process multiple
+chunks, so custom codecs should reset any context variables they set.
+
 With finite concurrency, `read_many` limits active reads and the number of
 batches waiting for placement in the built-in pipelines. Batched runs up to
 `async.concurrency` groups of at most `codec_pipeline.batch_size` chunks.

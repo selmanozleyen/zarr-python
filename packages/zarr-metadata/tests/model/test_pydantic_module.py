@@ -400,7 +400,7 @@ def test_error_a_field_bound_to_a_scope_refuses_an_instance_it_reads_differently
 
 def test_error_a_field_bound_to_a_scope_of_the_other_format() -> None:
     """A field of a v3 model bound to a v2 scope is refused when pydantic builds its schema, as every v3 reader refuses a v2 scope."""
-    with pytest.raises(TypeError, match="v3 document is read in a scope of that format"):
+    with pytest.raises(TypeError, match="context: expected a ZarrV3Context, got a ZarrV2Context"):
         TypeAdapter(Annotated[ZarrV3ArrayMetadata, zmp.InScope(CORE_V2_CONTEXT)])
 
 
@@ -554,7 +554,7 @@ def test_error_in_scope_annotates_a_model_class(annotation: object) -> None:
 
 
 def test_error_in_scope_takes_a_scope() -> None:
-    """`InScope` fixes a scope, so `None`, which elsewhere means the default scope, is a `TypeError` when it is built."""
+    """`InScope` fixes a scope, so `None` is a `TypeError` when it is built."""
     with pytest.raises(TypeError, match="InScope takes a ZarrV3Context or a ZarrV2Context"):
         zmp.InScope(None)  # pyright: ignore[reportArgumentType]
 

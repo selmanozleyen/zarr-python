@@ -27,7 +27,7 @@ from zarr_metadata._json import (
     within,
 )
 from zarr_metadata._sentinel import UNSET
-from zarr_metadata.definition._context import disagreements, scoped
+from zarr_metadata.definition._context import disagreements, require_context
 from zarr_metadata.definition._definition import (
     AcceptedDeclaration,
     ResolvedDeclaration,
@@ -60,9 +60,7 @@ from zarr_metadata.model._shared import (
     simplest,
     unclaimed_declarations_of,
 )
-
-# A runtime import: `get_type_hints` resolves the public signatures.
-from zarr_metadata.v2._context import ZarrV2Context  # noqa: TC001
+from zarr_metadata.v2._context import ZarrV2Context
 from zarr_metadata.v2._declaration_json import ZarrV2DataTypeMetadata
 from zarr_metadata.v2.array import (
     ZARR_V2_ARRAY_DEFAULT_DIMENSION_SEPARATOR,
@@ -452,9 +450,9 @@ ARRAY_FILE_ATTRIBUTES: Final = ValidationProblem(
 
 
 def read_array_metadata_v2(
-    value: object, *, context: ZarrV2Context | None = None
+    value: object, *, context: ZarrV2Context = CORE_V2_CONTEXT
 ) -> ZarrV2ArrayMetadataReading:
-    """Read `value`, a v2 array document, in `context` (`CORE_V2_CONTEXT` when none is given), whatever it holds.
+    """Read `value`, a v2 array document, in `context` (`CORE_V2_CONTEXT` by default), whatever it holds.
 
     The result holds everything the read finds: the dtype, the compressor
     and each filter as the scope read them (an `AcceptedDeclaration` read by
@@ -464,7 +462,7 @@ def read_array_metadata_v2(
     problem. One that the scope does not claim is not a problem.
     `fill_value` is checked against the dtype the scope read.
     """
-    context = scoped(context, CORE_V2_CONTEXT)
+    require_context(context, ZarrV2Context)
     reading, members = read_array_v2(value, context)
     if members is None:
         return reading
@@ -550,8 +548,8 @@ class ZarrV2ArrayMetadata(Keyed):
     A v2 document does not write this member: its `.zarray` key says the node is an array.
     """
 
-    def __init__(self, document: object, context: ZarrV2Context | None = None) -> None:
-        context = scoped(context, CORE_V2_CONTEXT)
+    def __init__(self, document: object, context: ZarrV2Context = CORE_V2_CONTEXT) -> None:
+        require_context(context, ZarrV2Context)
         reading, members = read_array_v2(document, context)
         if members is None:
             raise MetadataValidationError(reading.problems)
@@ -765,19 +763,19 @@ class ZarrV2ArrayMetadata(Keyed):
         """
         return type(self)(self._normal_form, context=self._context)
 
-    def with_context(self, context: ZarrV2Context | None = None) -> ZarrV2ArrayMetadata:
+    def with_context(self, context: ZarrV2Context = CORE_V2_CONTEXT) -> ZarrV2ArrayMetadata:
         """Return this document read in `context`, whatever that changes: a gain, a loss, or a conflict.
 
         Raises `MetadataValidationError` when the document has a problem
         in `context`. The existing reading is reused when `context` reads
         every claim identically.
         """
-        context = scoped(context, CORE_V2_CONTEXT)
+        require_context(context, ZarrV2Context)
         if disagreements(context, self._model_claims).agrees:
             return self._carried_to(self._of(self._document, context, self._reading, self._members))
         return type(self)(self._document, context=context)
 
-    def refined_in(self, context: ZarrV2Context | None = None) -> ZarrV2ArrayMetadata:
+    def refined_in(self, context: ZarrV2Context = CORE_V2_CONTEXT) -> ZarrV2ArrayMetadata:
         """Return this document read in `context`. `context` may claim names this scope left unclaimed, but must not contradict any claim.
 
         Raises `ScopeConflictError` when `context` reads a typestr or id
@@ -786,7 +784,7 @@ class ZarrV2ArrayMetadata(Keyed):
         in the document. Raises `MetadataValidationError` when a definition
         that `context` claims rejects what was written.
         """
-        context = scoped(context, CORE_V2_CONTEXT)
+        require_context(context, ZarrV2Context)
         found = disagreements(context, self._model_claims)
         if len(found.conflicts) != 0:
             raise ScopeConflictError(
@@ -802,7 +800,10 @@ class ZarrV2ArrayMetadata(Keyed):
 
     @classmethod
     def create_default(
-        cls, *, context: ZarrV2Context | None = None, **overrides: Unpack[ZarrV2ArrayMetadataUpdate]
+        cls,
+        *,
+        context: ZarrV2Context = CORE_V2_CONTEXT,
+        **overrides: Unpack[ZarrV2ArrayMetadataUpdate],
     ) -> ZarrV2ArrayMetadata:
         """Return a scalar `|u1` array, with any document members in `overrides` applied, read in `context`. `overrides` takes what `replace` takes, including `UNSET` to drop a member.
 
@@ -827,7 +828,7 @@ class ZarrV2ArrayMetadata(Keyed):
         its value. So `chunks` given without `shape` must have no
         dimensions, as the default shape has none.
         """
-        context = scoped(context, CORE_V2_CONTEXT)
+        require_context(context, ZarrV2Context)
         given = member_changes(
             overrides, ZarrV2ArrayMetadataUpdate, _ARRAY_METADATA_STANDARD_KEYS_V2
         )
@@ -842,7 +843,7 @@ class ZarrV2ArrayMetadata(Keyed):
 
     @classmethod
     def from_json(
-        cls, data: object, *, context: ZarrV2Context | None = None
+        cls, data: object, *, context: ZarrV2Context = CORE_V2_CONTEXT
     ) -> ZarrV2ArrayMetadata:
         """Return the model of `data`, a v2 array document with its attributes under `attributes`, read in `context`.
 
@@ -854,7 +855,7 @@ class ZarrV2ArrayMetadata(Keyed):
 
     @classmethod
     def from_key_value(
-        cls, mapping: Mapping[StoreKey, bytes], *, context: ZarrV2Context | None = None
+        cls, mapping: Mapping[StoreKey, bytes], *, context: ZarrV2Context = CORE_V2_CONTEXT
     ) -> ZarrV2ArrayMetadata:
         """Return the model of the array at `.zarray` in `mapping`, with the attributes at `.zattrs` when that key exists, read in `context`.
 
@@ -863,7 +864,7 @@ class ZarrV2ArrayMetadata(Keyed):
         valid, with every problem the read finds. Raises `TypeError` for a
         scope of another format before any bytes are decoded.
         """
-        context = scoped(context, CORE_V2_CONTEXT)
+        require_context(context, ZarrV2Context)
         files, problems = decoded_node_files_v2(
             mapping, (ZARR_V2_ARRAY_METADATA_STORE_KEY, ZARR_V2_ATTRIBUTES_STORE_KEY)
         )

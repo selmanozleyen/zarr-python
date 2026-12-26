@@ -21,7 +21,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, TypedDict, cast
+from typing import Annotated, Any, Literal, TypeAlias, TypedDict, cast
 
 from annotated_types import Ge
 
@@ -36,9 +36,7 @@ from zarr_metadata._json import (
 )
 from zarr_metadata._sentinel import UNSET
 from zarr_metadata._typed_json import Loc, check
-from zarr_metadata.definition._context import (
-    scoped,
-)
+from zarr_metadata.definition._context import require_context
 from zarr_metadata.definition._definition import (
     ResolvedDeclaration,
     fill_value_problems,
@@ -52,17 +50,15 @@ from zarr_metadata.model._group_v2 import (
     read_node_metadata_v2,
 )
 from zarr_metadata.model._group_v3 import ZarrV3NodeMetadataReading, read_node_metadata_v3
+from zarr_metadata.v2._context import ZarrV2Context
 from zarr_metadata.v2._definition import ZarrV2DataTypeDefinition
 from zarr_metadata.v2.array import ZARR_V2_ARRAY_METADATA_STORE_KEY
 from zarr_metadata.v2.definition import CORE_V2_CONTEXT
 from zarr_metadata.v2.group import ZARR_V2_GROUP_METADATA_STORE_KEY
+from zarr_metadata.v3._context import ZarrV3Context
 from zarr_metadata.v3._core import CORE_AND_EXTENSIONS_CONTEXT
 from zarr_metadata.v3._definition import DataTypeDefinition
 from zarr_metadata.v3.consolidated import ZARR_V3_CONSOLIDATED_METADATA_KEY
-
-if TYPE_CHECKING:
-    from zarr_metadata.v2._context import ZarrV2Context
-    from zarr_metadata.v3._context import ZarrV3Context
 
 RepairKind: TypeAlias = Literal[
     "zero_chunk_length",
@@ -146,7 +142,7 @@ class ZarrV3NonFiniteFillValueArrayMetadataJSON(TypedDict):
 
 
 def repair_node_metadata_v3(
-    value: object, *, context: ZarrV3Context | None = None
+    value: object, *, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
 ) -> tuple[object, tuple[Repair, ...]]:
     """Undo each known writer bug in `value`, a v3 `zarr.json`, and return the result with the list of changes.
 
@@ -166,7 +162,8 @@ def repair_node_metadata_v3(
     `fill_value_named`, which no read runs, runs only for such a fill
     value that the check refuses.
     """
-    return _repaired(value, (), scoped(context, CORE_AND_EXTENSIONS_CONTEXT))
+    require_context(context, ZarrV3Context)
+    return _repaired(value, (), context)
 
 
 def _repaired(value: object, at: Loc, context: ZarrV3Context) -> tuple[object, tuple[Repair, ...]]:
@@ -292,7 +289,7 @@ class ZarrV3RepairedNodeMetadataReading:
 
 
 def read_repaired_node_metadata_v3(
-    value: object, *, context: ZarrV3Context | None = None
+    value: object, *, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
 ) -> ZarrV3RepairedNodeMetadataReading:
     """Read `value`, a v3 `zarr.json`, in `context` as `read_node_metadata_v3` does, after `repair_node_metadata_v3` has undone each known writer bug in it.
 
@@ -301,7 +298,7 @@ def read_repaired_node_metadata_v3(
     Content that no repair applies to is read as it is, and reported the
     same way `read_node_metadata_v3` reports it.
     """
-    context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+    require_context(context, ZarrV3Context)
     repaired, repairs = repair_node_metadata_v3(value, context=context)
     return ZarrV3RepairedNodeMetadataReading(
         read_node_metadata_v3(repaired, context=context), repairs
@@ -316,7 +313,7 @@ class ZarrV2ZGroupWithConsolidatedMetadataJSON(TypedDict):
 
 
 def repair_consolidated_metadata_v2(
-    value: object, *, context: ZarrV2Context | None = None
+    value: object, *, context: ZarrV2Context = CORE_V2_CONTEXT
 ) -> tuple[object, tuple[Repair, ...]]:
     """Undo each known writer bug in `value`, a v2 `.zmetadata`, and return the result with the list of changes.
 
@@ -329,7 +326,7 @@ def repair_consolidated_metadata_v2(
     `value` is not modified. A document with none of the bugs is returned
     as it is, with no repairs.
     """
-    context = scoped(context, CORE_V2_CONTEXT)
+    require_context(context, ZarrV2Context)
     if not is_json_object(value):
         return value, ()
     document = value
@@ -398,7 +395,7 @@ class ZarrV2NonFiniteFillValueArrayMetadataJSON(TypedDict):
 
 
 def repair_node_metadata_v2(
-    files: Mapping[str, object], *, context: ZarrV2Context | None = None
+    files: Mapping[str, object], *, context: ZarrV2Context = CORE_V2_CONTEXT
 ) -> tuple[Mapping[str, object], tuple[Repair, ...]]:
     """Undo each known writer bug in `files`, a v2 node's files as `read_node_metadata_v2` takes them, and return the result with the list of changes.
 
@@ -418,7 +415,7 @@ def repair_node_metadata_v2(
     value is repaired. Its `fill_value_named`, which no read runs, runs
     only for such a fill value that the check refuses.
     """
-    context = scoped(context, CORE_V2_CONTEXT)
+    require_context(context, ZarrV2Context)
     if ZARR_V2_ARRAY_METADATA_STORE_KEY not in files:
         return files, ()
     repairs: list[Repair] = []
@@ -540,7 +537,7 @@ class ZarrV2RepairedNodeMetadataReading:
 
 
 def read_repaired_node_metadata_v2(
-    files: Mapping[str, object], *, context: ZarrV2Context | None = None
+    files: Mapping[str, object], *, context: ZarrV2Context = CORE_V2_CONTEXT
 ) -> ZarrV2RepairedNodeMetadataReading:
     """Read `files`, a v2 node's files, in `context` as `read_node_metadata_v2` does, after `repair_node_metadata_v2` has undone each known writer bug in them.
 
@@ -549,7 +546,7 @@ def read_repaired_node_metadata_v2(
     Content that no repair applies to is read as it is, and reported the
     same way `read_node_metadata_v2` reports it.
     """
-    context = scoped(context, CORE_V2_CONTEXT)
+    require_context(context, ZarrV2Context)
     repaired, repairs = repair_node_metadata_v2(files, context=context)
     return ZarrV2RepairedNodeMetadataReading(
         read_node_metadata_v2(repaired, context=context), repairs
@@ -567,7 +564,7 @@ class ZarrV2RepairedConsolidatedMetadataReading:
 
 
 def read_repaired_consolidated_metadata_v2(
-    value: object, *, context: ZarrV2Context | None = None
+    value: object, *, context: ZarrV2Context = CORE_V2_CONTEXT
 ) -> ZarrV2RepairedConsolidatedMetadataReading:
     """Read `value`, a v2 `.zmetadata`, in `context` as `read_consolidated_metadata_v2` does, after `repair_consolidated_metadata_v2` has undone each known writer bug in it.
 
@@ -577,7 +574,7 @@ def read_repaired_consolidated_metadata_v2(
     read as it is, and reported the same way
     `read_consolidated_metadata_v2` reports it.
     """
-    context = scoped(context, CORE_V2_CONTEXT)
+    require_context(context, ZarrV2Context)
     repaired, repairs = repair_consolidated_metadata_v2(value, context=context)
     return ZarrV2RepairedConsolidatedMetadataReading(
         read_consolidated_metadata_v2(repaired, context=context), repairs

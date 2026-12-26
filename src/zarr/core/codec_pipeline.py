@@ -31,7 +31,14 @@ from zarr.core.chunk_utils import (
     merge_and_encode_chunk,
     scatter_chunk,
 )
-from zarr.core.common import _map_reads, concurrent_iter, concurrent_map
+from zarr.core.common import (
+    _finish_reads,
+    _map_reads,
+    _read_checkpoint,
+    _read_limit,
+    concurrent_iter,
+    concurrent_map,
+)
 from zarr.core.config import config
 from zarr.core.decode_limit import bytes_codec_limits, with_decode_limit
 from zarr.errors import ZarrUserWarning
@@ -367,7 +374,7 @@ async def _fetch_and_place(
     workers = _resolve_max_workers()
     pool = _get_pool(workers) if workers > 1 else None
     loop = asyncio.get_running_loop()
-    limit = config.get("async.concurrency") or len(batch)
+    limit = _read_limit() or len(batch)
     fetch = asyncio.Semaphore(limit)
     # The shared thread pool may have grown under a larger previous setting.
     decode = asyncio.Semaphore(workers) if _pool_size > workers else None
@@ -386,12 +393,12 @@ async def _fetch_and_place(
             # An inline miss skips the decoder's suspension point. Yield before
             # the first fill, then once per window of outstanding reads.
             if missing == 0:
-                await asyncio.sleep(0)
+                await _read_checkpoint()
             missing = (missing + 1) % (limit + workers)
             return place(item, None)
         if pool is None:
             # Give the next GET a chance to start before decoding inline.
-            await asyncio.sleep(0)
+            await _read_checkpoint()
             chunk = transform.decode_chunk(raw, spec)
         elif decode is None:
             chunk = await loop.run_in_executor(pool, transform.decode_chunk, raw, spec)
@@ -737,21 +744,8 @@ async def _revoke_placements(group: Sequence[_GroupedRead]) -> None:
     """Detach all outputs, then let copies that already started finish."""
     copies = [targets.revoke() for _, _, _, targets, _ in group]
     active = [copy for copy in copies if copy is not None]
-    if not active:
-        return
-
-    # Workers signal completion directly, even if all executor threads are busy.
-    # Defer any further cancellation until the caller can safely reuse its buffers.
-    cleanup = asyncio.gather(*active)
-    cancelled = None
-    while not cleanup.done():
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError as exc:
-            cancelled = exc
-    cleanup.result()
-    if cancelled is not None:
-        raise cancelled
+    if active:
+        await _finish_reads(active)
 
 
 class _SupportsRead(Protocol):
@@ -777,7 +771,8 @@ async def read_many(
     for batch, out, drop_axes in requests:
         statuses = await pipeline.read(batch, out, drop_axes=drop_axes)
         if statuses is not None:
-            results.append(statuses)
+            # A legacy pipeline may reuse its metadata on the next read.
+            results.append(tuple(status.copy() for status in statuses))
     return tuple(results) if len(results) == len(requests) else None
 
 

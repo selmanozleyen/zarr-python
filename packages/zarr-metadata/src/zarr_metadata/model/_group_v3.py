@@ -40,7 +40,7 @@ from zarr_metadata._json import (
 from zarr_metadata._json import prefixed as _prefix
 from zarr_metadata._sentinel import UNSET
 from zarr_metadata._typed_json import check
-from zarr_metadata.definition._context import disagreements, scoped
+from zarr_metadata.definition._context import disagreements, require_context
 from zarr_metadata.definition._definition import (
     UnclaimedDeclaration,
     declarations_of,
@@ -87,9 +87,7 @@ from zarr_metadata.v3._common import (
     ZarrV3NodeType,
     is_zarr_v3_node_type,
 )
-
-# A runtime import: `get_type_hints` resolves the public signatures.
-from zarr_metadata.v3._context import ZarrV3Context  # noqa: TC001
+from zarr_metadata.v3._context import ZarrV3Context
 from zarr_metadata.v3._core import CORE_AND_EXTENSIONS_CONTEXT
 from zarr_metadata.v3._definition import GroupExtraFieldDefinition
 from zarr_metadata.v3._hierarchy import hierarchy_problems, path_faults
@@ -207,8 +205,10 @@ class ZarrV3GroupMetadata(Keyed):
     node_type: Final[Literal["group"]] = "group"  # noqa: PYI064 - as above
     """The kind of node, `"group"`. A class constant: comparing it narrows a union of models."""
 
-    def __init__(self, document: object, context: ZarrV3Context | None = None) -> None:
-        context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+    def __init__(
+        self, document: object, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
+    ) -> None:
+        require_context(context, ZarrV3Context)
         reading, members = read_group_v3(document, context)
         if members is None or len(reading.problems) != 0:
             raise MetadataValidationError(reading.problems)
@@ -412,14 +412,18 @@ class ZarrV3GroupMetadata(Keyed):
         """
         return type(self)(self._normal_form, context=self._context)
 
-    def with_context(self, context: ZarrV3Context | None = None) -> ZarrV3GroupMetadata:
+    def with_context(
+        self, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
+    ) -> ZarrV3GroupMetadata:
         """Return this document read in `context`, whatever that changes. Raises `MetadataValidationError` when the document has a problem in `context`. The existing reading is reused when `context` reads every claim identically."""
-        context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+        require_context(context, ZarrV3Context)
         if disagreements(context, self._model_claims).agrees:
             return self._carried_to(self._of(self._document, context, self._reading, self._members))
         return type(self)(self._document, context=context)
 
-    def refined_in(self, context: ZarrV3Context | None = None) -> ZarrV3GroupMetadata:
+    def refined_in(
+        self, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
+    ) -> ZarrV3GroupMetadata:
         """Return this document read in `context`. `context` may claim names this scope left unclaimed, but must not contradict any claim.
 
         Raises `ScopeConflictError` when `context` reads an extra field with
@@ -431,7 +435,7 @@ class ZarrV3GroupMetadata(Keyed):
         in `context`, and `ZarrV3ConsolidatedMetadata.refined_in` checks
         that they read the same there.
         """
-        context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+        require_context(context, ZarrV3Context)
         found = disagreements(context, self._model_claims)
         if len(found.conflicts) != 0:
             raise ScopeConflictError(
@@ -449,11 +453,11 @@ class ZarrV3GroupMetadata(Keyed):
     def create_default(
         cls,
         *,
-        context: ZarrV3Context | None = None,
+        context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT,
         **overrides: Unpack[ZarrV3GroupMetadataUpdate],
     ) -> ZarrV3GroupMetadata:
         """Return a group with no attributes, with any document members in `overrides` applied, read in `context`. `overrides` takes what `replace` takes, including `UNSET` to drop a member and a `ZarrV3ConsolidatedMetadata` as `consolidated_metadata`. Raises `MetadataValidationError` when the resulting document has a problem."""
-        context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+        require_context(context, ZarrV3Context)
         changes = member_changes(
             overrides, ZarrV3GroupMetadataUpdate, GroupExtraFieldDefinition.spec_members
         )
@@ -463,7 +467,7 @@ class ZarrV3GroupMetadata(Keyed):
 
     @classmethod
     def from_json(
-        cls, data: object, *, context: ZarrV3Context | None = None
+        cls, data: object, *, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
     ) -> ZarrV3GroupMetadata:
         """Return the model of `data`, a v3 group document read in `context`.
 
@@ -482,7 +486,10 @@ class ZarrV3GroupMetadata(Keyed):
 
     @classmethod
     def from_key_value(
-        cls, mapping: Mapping[StoreKey, bytes], *, context: ZarrV3Context | None = None
+        cls,
+        mapping: Mapping[StoreKey, bytes],
+        *,
+        context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT,
     ) -> ZarrV3GroupMetadata:
         """Return the model of the group document at `zarr.json` in `mapping`, read in `context`.
 
@@ -490,7 +497,7 @@ class ZarrV3GroupMetadata(Keyed):
         are not JSON, or the document is not valid. Raises `TypeError` for
         a scope of another format before any bytes are decoded.
         """
-        context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+        require_context(context, ZarrV3Context)
         return cls(load_store_json(mapping, ZARR_V3_GROUP_METADATA_STORE_KEY), context=context)
 
 
@@ -543,8 +550,10 @@ class ZarrV3ConsolidatedMetadata(Keyed):
     must_understand: Final = False
     """Always `False`: a reader that does not recognize consolidated metadata may ignore it."""
 
-    def __init__(self, member: object, context: ZarrV3Context | None = None) -> None:
-        context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+    def __init__(
+        self, member: object, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
+    ) -> None:
+        require_context(context, ZarrV3Context)
         # The member is always under a group's key, even when read on its
         # own, so nesting depth is counted from there, as in the group.
         readings, members, document, problems = _read_consolidated_v3(
@@ -628,22 +637,26 @@ class ZarrV3ConsolidatedMetadata(Keyed):
         """
         return type(self)(self._normal_form, context=self._context)
 
-    def with_context(self, context: ZarrV3Context | None = None) -> ZarrV3ConsolidatedMetadata:
+    def with_context(
+        self, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
+    ) -> ZarrV3ConsolidatedMetadata:
         """Return this member with every document read in `context`, whatever that changes. Raises `MetadataValidationError` when a document has a problem in `context`. The existing readings are reused when `context` reads every claim of every document identically."""
-        context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+        require_context(context, ZarrV3Context)
         if disagreements(context, self._model_claims).agrees:
             moved = {path: node.with_context(context) for path, node in self._metadata.items()}
             return self._carried_to(self._of(self._document, context, moved))
         return type(self)(self._document, context=context)
 
-    def refined_in(self, context: ZarrV3Context | None = None) -> ZarrV3ConsolidatedMetadata:
+    def refined_in(
+        self, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
+    ) -> ZarrV3ConsolidatedMetadata:
         """Return this member with every document read in `context`. `context` may claim names this scope left unclaimed, but must not contradict any claim.
 
         Raises `ScopeConflictError` naming each conflict, located at the
         document's path. Raises `MetadataValidationError` when a gain
         exposes a problem.
         """
-        context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+        require_context(context, ZarrV3Context)
         conflicts = [
             dataclasses.replace(
                 conflict, loc=("metadata", path, *(() if conflict.loc is None else conflict.loc))
@@ -664,7 +677,7 @@ class ZarrV3ConsolidatedMetadata(Keyed):
 
     @classmethod
     def from_json(
-        cls, data: object, *, context: ZarrV3Context | None = None
+        cls, data: object, *, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
     ) -> ZarrV3ConsolidatedMetadata:
         """Return the model of `data`, a group's `consolidated_metadata` member. Each document is read once in `context`, as the array or group its `node_type` declares. Raises `MetadataValidationError` with every problem found."""
         return cls(data, context=context)
@@ -732,10 +745,10 @@ class ZarrV3ConsolidatedMetadataReading:
 
 
 def read_consolidated_metadata_v3(
-    value: object, *, context: ZarrV3Context | None = None
+    value: object, *, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
 ) -> ZarrV3ConsolidatedMetadataReading:
-    """Read `value`, a group's `consolidated_metadata` member, in `context` (`CORE_AND_EXTENSIONS_CONTEXT` when none is given), whatever it holds: every problem the read finds, and the model when there are none. This is the form of `ZarrV3ConsolidatedMetadata(value, context)` that returns problems instead of raising them."""
-    context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+    """Read `value`, a group's `consolidated_metadata` member, in `context` (`CORE_AND_EXTENSIONS_CONTEXT` by default), whatever it holds: every problem the read finds, and the model when there are none. This is the form of `ZarrV3ConsolidatedMetadata(value, context)` that returns problems instead of raising them."""
+    require_context(context, ZarrV3Context)
     readings, members, document, problems = _read_consolidated_v3(
         value, context, (ZARR_V3_CONSOLIDATED_METADATA_KEY,)
     )
@@ -777,7 +790,7 @@ ZarrV3NodeMetadataReading = TypeAliasType(
 
 
 def read_node_metadata_v3(
-    value: object, *, context: ZarrV3Context | None = None
+    value: object, *, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
 ) -> ZarrV3NodeMetadataReading:
     """Read `value`, a v3 `zarr.json`, in `context` as the node type its `node_type` declares.
 
@@ -790,7 +803,7 @@ def read_node_metadata_v3(
     read `node_type` from unvalidated JSON, and a document in another
     format is reported as not v3.
     """
-    context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+    require_context(context, ZarrV3Context)
     node_type, problems = _node_type(value)
     if node_type == "array":
         return read_array_metadata_v3(value, context=context)
@@ -800,7 +813,7 @@ def read_node_metadata_v3(
 
 
 def read_openable_node_metadata_v3(
-    value: object, *, context: ZarrV3Context | None = None
+    value: object, *, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
 ) -> ZarrV3NodeMetadataReading:
     """Read `value`, a v3 `zarr.json`, in `context` as `read_node_metadata_v3` does, and also report each declaration a reader must understand to open the node that nothing in `context` claims.
 
@@ -842,7 +855,7 @@ ZarrV3NodeMetadata = TypeAliasType("ZarrV3NodeMetadata", ZarrV3ArrayMetadata | Z
 
 
 def node_metadata_from_json_v3(
-    data: object, *, context: ZarrV3Context | None = None
+    data: object, *, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
 ) -> ZarrV3NodeMetadata:
     """Return the model of `data`, a v3 `zarr.json` read in `context`, as the node type its `node_type` declares.
 
@@ -852,7 +865,7 @@ def node_metadata_from_json_v3(
     `MetadataValidationError` with every problem `read_node_metadata_v3`
     finds, including a `node_type` that is neither array nor group.
     """
-    context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+    require_context(context, ZarrV3Context)
     reading = read_node_metadata_v3(data, context=context)
     if reading.metadata is None:
         raise MetadataValidationError(reading.problems)
@@ -860,14 +873,14 @@ def node_metadata_from_json_v3(
 
 
 def node_metadata_from_key_value_v3(
-    mapping: Mapping[StoreKey, bytes], *, context: ZarrV3Context | None = None
+    mapping: Mapping[StoreKey, bytes], *, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
 ) -> ZarrV3NodeMetadata:
     """Return the model of the document at `zarr.json` in `mapping`, read in `context` as the node type its `node_type` declares, as `node_metadata_from_json_v3` reads it.
 
     Raises `MetadataValidationError` when the key is missing, its bytes
     are not JSON, or the document is not a valid array or group.
     """
-    context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+    require_context(context, ZarrV3Context)
     # Array documents and group documents are both stored at `zarr.json`.
     document = load_store_json(mapping, ZARR_V3_GROUP_METADATA_STORE_KEY)
     return node_metadata_from_json_v3(document, context=context)
@@ -932,7 +945,7 @@ class GroupMembersV3:
 
 
 def read_group_metadata_v3(
-    value: object, *, context: ZarrV3Context | None = None
+    value: object, *, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
 ) -> ZarrV3GroupMetadataReading:
     """Read `value`, a v3 group document, in `context`, whatever it holds: every problem, and the model when there are none.
 
@@ -947,7 +960,7 @@ def read_group_metadata_v3(
     form of `ZarrV3GroupMetadata(value, context)` that returns problems
     instead of raising them.
     """
-    context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+    require_context(context, ZarrV3Context)
     reading, members = read_group_v3(value, context)
     if members is None or members.document is None:
         return reading
