@@ -704,12 +704,12 @@ def _plan_reads(
     order = [[0] * len(req.batch_info) for req in requests]
     groups: dict[object, list[tuple[int, int, slice | None]]] = {}
     store = None
-    compatible = True
+    single_store = True
     for i, request in enumerate(requests):
         for j, (getter, spec, selection, _, _) in enumerate(request.batch_info):
             if type(getter) is not StorePath or (store is not None and getter.store is not store):
-                # Never mix getters with different sync-IO capabilities.
-                compatible = False
+                # Only coalesce paths belonging to the same store.
+                single_store = False
                 groups[object()] = [(i, j, None)]
                 continue
             store = getter.store
@@ -758,7 +758,7 @@ def _plan_reads(
                 relative = slice(span.start - offset, span.stop - offset)
             batch[-1][3].placements.append((out, relative, destination, axes))
             order[i][j] = len(batch) - 1
-    return batch, order, compatible
+    return batch, order, single_store
 
 
 def _use_sync_read(pipeline: FusedCodecPipeline, getter: ByteGetter) -> bool:
@@ -807,23 +807,18 @@ class _BuiltinPipeline(CodecPipeline):
             if self.supports_partial_decode and isinstance(codec, ArrayBytesCodecPartialDecodeMixin)
             else None
         )
-        batch, order, compatible = _plan_reads(requests, partial=partial)
+        batch, order, single_store = _plan_reads(requests, partial=partial)
         if not batch:
             return tuple(() for _ in requests)
 
-        limit = len(batch)
-        if not compatible and isinstance(self, FusedCodecPipeline):
-            sync = _use_sync_read(self, batch[0][0])
-            if any(_use_sync_read(self, item[0]) != sync for item in batch):
-                limit = 1
-
-        results: list[GetResult] = []
-        for group in batched(batch, limit):
-            try:
-                results.extend(await self._execute_read(group, None))
-            except BaseException:
-                await _revoke_placements(group)
-                raise
+        try:
+            if isinstance(self, FusedCodecPipeline) and not single_store:
+                results = await self._read_mixed(batch)
+            else:
+                results = await self._execute_read(batch, None)
+        except BaseException:
+            await _revoke_placements(batch)
+            raise
         return tuple(tuple(results[i].copy() for i in positions) for positions in order)
 
 
@@ -1581,6 +1576,20 @@ class FusedCodecPipeline(_BuiltinPipeline):
         drop_axes: tuple[int, ...] = (),
     ) -> tuple[GetResult, ...]:
         return await FusedCodecPipeline._execute_read(self, batch_info, out, drop_axes)
+
+    async def _read_mixed(self, batch: Sequence[_GroupedRead]) -> tuple[GetResult, ...]:
+        """Keep adjacent getters with the same I/O capabilities together."""
+        results: list[GetResult] = []
+        start = 0
+        while start < len(batch):
+            # Recheck the next store after each await. Its capabilities can change.
+            sync = _use_sync_read(self, batch[start][0])
+            stop = start + 1
+            while stop < len(batch) and _use_sync_read(self, batch[stop][0]) == sync:
+                stop += 1
+            results.extend(await self._execute_read(batch[start:stop], None))
+            start = stop
+        return tuple(results)
 
     async def _execute_read(
         self,
