@@ -19,6 +19,7 @@ from zarr.core.buffer.core import default_buffer_prototype
 from zarr.core.codec_pipeline import codecs_from_list, read_many
 from zarr.core.config import config as zarr_config
 from zarr.core.indexing import BasicIndexer, OrthogonalIndexer
+from zarr.registry import register_read_many
 from zarr.storage import MemoryStore
 
 if TYPE_CHECKING:
@@ -221,6 +222,69 @@ def _requests(a: Any, keys: Sequence[Selector]) -> list[ReadRequest]:
     return [request(key) for key in keys]
 
 
+def test_read_many_protocol_requires_an_implementation() -> None:
+    from inspect import isabstract
+
+    from zarr.abc.codec import SupportsReadMany
+
+    class Incomplete(SupportsReadMany):
+        pass
+
+    assert isabstract(Incomplete)
+
+
+async def test_read_many_requires_exact_registration() -> None:
+    a = zarr.create_array({}, data=np.arange(4), chunks=(2,))
+    pipeline = a.async_array.codec_pipeline
+    calls: list[str] = []
+
+    class External:
+        async def read(self, *args: Any, **kwargs: Any) -> None:
+            calls.append("one")
+            await pipeline.read(*args, **kwargs)
+
+        async def read_many(self, requests: Sequence[ReadRequest]) -> None:
+            calls.append("many")
+            for batch, out, axes in requests:
+                await pipeline.read(batch, out, drop_axes=axes)
+
+    class Subclass(External):
+        pass
+
+    async def check(p: External, expected: list[str]) -> None:
+        calls.clear()
+        requests = _requests(a, [slice(1, 3), slice(3, 4)])
+        assert await read_many(p, requests) is None
+        assert calls == expected
+        for req, values in zip(requests, [[1, 2], [3]], strict=True):
+            np.testing.assert_array_equal(req.out.as_numpy_array(), values)
+
+    await check(External(), ["one", "one"])
+    register_read_many(External)
+    await check(External(), ["many"])
+    with pytest.raises(TypeError, match="define its own read_many"):
+        register_read_many(Subclass)
+    await check(Subclass(), ["one", "one"])
+
+
+async def test_read_many_preserves_instance_partial_decoder() -> None:
+    from unittest.mock import AsyncMock
+
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+
+    data = np.arange(4)
+    a = zarr.create_array({}, data=data, chunks=(2,), compressors=None)
+    codec = BytesCodec()
+    custom = AsyncMock(wraps=codec.decode_partial)
+    object.__setattr__(codec, "decode_partial", custom)
+    with zarr_config.set({"codec_pipeline.batch_size": 2}):
+        pipeline = BatchedCodecPipeline.from_codecs([codec])
+        requests = _requests(a, [slice(0, 2), slice(2, 4)])
+        await read_many(pipeline, requests)
+    custom.assert_awaited_once()
+    np.testing.assert_array_equal(np.concatenate([r.out.as_numpy_array() for r in requests]), data)
+
+
 async def test_optional_read_many_propagates_errors() -> None:
     class ExternalPipeline:
         async def read(self, *args: Any, **kwargs: Any) -> Never:
@@ -230,6 +294,7 @@ async def test_optional_read_many_propagates_errors() -> None:
             raise AttributeError("failed inside the pipeline")
 
     a = zarr.create_array({}, data=np.arange(4), chunks=(2,))
+    register_read_many(ExternalPipeline)
     with pytest.raises(AttributeError, match="failed inside the pipeline"):
         await read_many(ExternalPipeline(), _requests(a, [slice(0, 1), slice(1, 2)]))
 
@@ -245,6 +310,7 @@ async def test_read_many_outputs_and_statuses(pipeline_class: str, read_only: bo
     builtin = a.async_array.codec_pipeline
     pipeline = SimpleNamespace(read=builtin.read) if read_only else builtin
     results = await read_many(pipeline, requests)
+    assert results is not None
     assert [[r["status"] for r in group] for group in results] == [
         ["present", "missing", "missing"],
         ["present"],
@@ -296,6 +362,7 @@ async def test_read_many_partial_order(
     ):
         results = await read_many(a.async_array.codec_pipeline, requests)
     assert get.call_count + get_sync.call_count == gets
+    assert results is not None
     for req, key, result in zip(requests, keys, results, strict=True):
         assert result == ({"status": "present"},)
         np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
@@ -330,9 +397,62 @@ async def test_read_many_packs_unique_rows(
         results = await read_many(a.async_array.codec_pipeline, requests)
     assert decode.call_count == (7 if width == 2 else 2)
     assert [call.kwargs["shape"] for call in allocate.call_args_list] == [(10, 8)]
+    assert results is not None
     for req, key, result in zip(requests, keys, results, strict=True):
         assert result == ({"status": "present"},)
         np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
+
+
+async def test_packed_rows_share_one_plan_across_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    from zarr.core.chunk_utils import _ReadTargets
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+
+    data = np.arange(64 * 8).reshape(64, 8)
+    a = zarr.create_array({}, data=data, chunks=(64, 1), shards=(64, 8), compressors=None)
+    keys = [slice(i, i + 1) for i in range(0, 64, 2)]
+    requests = _requests(a, keys)
+    execute = BatchedCodecPipeline._execute_read
+    plans: list[object] = []
+
+    async def record(self: Any, batch: Any, out: Any, *args: Any) -> Any:
+        items = list(batch)
+        for _, _, _, target, _ in items:
+            if isinstance(target, _ReadTargets) and target.rows is None:
+                assert len(target.placements) == 1
+                plans.append(target.placements[0][1])
+        return await execute(self, items, out, *args)
+
+    monkeypatch.setattr(BatchedCodecPipeline, "_execute_read", record)
+    await read_many(a.async_array.codec_pipeline, requests)
+    assert len(plans) == 8
+    assert all(plan is plans[0] for plan in plans)
+    for req, key in zip(requests, keys, strict=True):
+        np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
+
+
+@pytest.mark.parametrize("shards", [None, (32,)])
+async def test_registered_subclass_retains_partial_override(shards: tuple[int, ...] | None) -> None:
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+    from zarr.core.metadata.v3 import ArrayV3Metadata
+
+    calls: list[object] = []
+
+    class Custom(BatchedCodecPipeline):
+        async def read_many(self, requests: Sequence[ReadRequest]) -> Any:
+            return await super().read_many(requests)
+
+        async def decode_partial_batch(self, batch_info: Any) -> Any:
+            batch = list(batch_info)
+            calls.extend(selection for _, selection, _ in batch)
+            return await super().decode_partial_batch(batch)
+
+    register_read_many(Custom)
+    a = zarr.create_array({}, data=np.arange(32), chunks=(16,), shards=shards, compressors=None)
+    requests = _requests(a, [slice(1, 3), slice(14, 16)])
+    assert isinstance(a.metadata, ArrayV3Metadata)
+    await read_many(Custom.from_codecs(a.metadata.codecs), requests)
+    assert len(calls) == 2
+    assert all(isinstance(s, tuple) for s in calls)
 
 
 async def test_read_many_sharding_subclass_receives_normal_selections() -> None:
@@ -433,7 +553,6 @@ async def test_read_many_custom_inner_pipeline(
             return await super().read(batch, out, drop_axes)
 
     def switch_pipeline() -> None:
-        monkeypatch.setattr("zarr.core.codec_pipeline.get_pipeline_class", lambda: Custom)
         monkeypatch.setattr("zarr.codecs.sharding.get_pipeline_class", lambda: Custom)
 
     if during_io:
@@ -580,14 +699,20 @@ async def test_batched_partial_read_yields_to_cancellation(
 
 @pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
 @pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 4])
 async def test_read_many_stops_queued_reads(
     pipeline_class: str,
     monkeypatch: pytest.MonkeyPatch,
     failure: type[BaseException],
     compressed: bool,
+    batch_size: int,
 ) -> None:
     with zarr_config.set(
-        {"async.concurrency": 1, "codec_pipeline.max_workers": 1, "codec_pipeline.batch_size": 1}
+        {
+            "async.concurrency": 1,
+            "codec_pipeline.max_workers": 1,
+            "codec_pipeline.batch_size": batch_size,
+        }
     ):
         a = zarr.create_array(
             {}, data=np.arange(32), chunks=(1,), compressors=[GzipCodec()] if compressed else None
@@ -715,7 +840,7 @@ async def test_read_many_custom_pipeline_still_merges_touching_rows(
         a = zarr.create_array({}, data=data, chunks=(64,), compressors=None)
         keys = [slice(0, 18), slice(16, 28), slice(28, 38)]
         reqs = _requests(a, keys)
-        monkeypatch.setattr("zarr.core.codec_pipeline.get_pipeline_class", lambda: Custom)
+        monkeypatch.setattr("zarr.codecs.sharding.get_pipeline_class", lambda: Custom)
         with patch.object(a.store, "get", wraps=a.store.get) as read:
             await read_many(a.async_array.codec_pipeline, reqs)
         assert read.call_count == 1
@@ -731,6 +856,7 @@ async def test_read_many_async_store(pipeline_class: str, monkeypatch: pytest.Mo
     keys = [slice(3, 10), slice(1, 4), slice(8, 11)]
     requests = _requests(a, keys)
     statuses = await read_many(a.async_array.codec_pipeline, requests)
+    assert statuses is not None
     assert [r["status"] for r in statuses[0]] == ["present", "missing", "present"]
     for key, req in zip(keys, requests, strict=True):
         np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
@@ -808,7 +934,6 @@ async def test_read_many_no_late_writes(
         class Custom(BatchedCodecPipeline):
             pass
 
-        monkeypatch.setattr("zarr.core.codec_pipeline.get_pipeline_class", lambda: Custom)
         monkeypatch.setattr("zarr.codecs.sharding.get_pipeline_class", lambda: Custom)
     elif cancel:
         from zarr.storage._common import StorePath
@@ -962,6 +1087,35 @@ async def test_pipeline_private_name_collision(pipeline_class: str) -> None:
     await read_many(custom, requests)
     for i, req in enumerate(requests):
         np.testing.assert_array_equal(req.out.as_numpy_array(), [i])
+
+
+async def test_fused_read_many_respects_reduced_pool_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from zarr.core.codec_pipeline import _get_pool
+
+    with zarr_config.set(
+        {
+            "codec_pipeline.path": pipeline_paths[1],
+            "codec_pipeline.max_workers": 2,
+            "async.concurrency": 4,
+        }
+    ):
+        a = zarr.create_array({}, data=np.arange(12), chunks=(1,), compressors=[GzipCodec()])
+        monkeypatch.setattr(a.store, "_supports_sync_io", False, raising=False)
+        pool = _get_pool(6)
+        loop = asyncio.get_running_loop()
+        submit = loop.run_in_executor
+        pending: set[asyncio.Future[Any]] = set()
+
+        def track(executor: Any, *args: Any) -> Any:
+            future = submit(executor, *args)
+            if executor is pool:
+                pending.add(future)
+                future.add_done_callback(pending.discard)
+                assert sum(not f.done() for f in pending) <= 2
+            return future
+
+        monkeypatch.setattr(loop, "run_in_executor", track)
+        await read_many(a.async_array.codec_pipeline, _requests(a, [slice(0, 6), slice(6, 12)]))
 
 
 @pytest.mark.parametrize("sync_store", [True, False])

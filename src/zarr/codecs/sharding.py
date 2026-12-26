@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -39,6 +39,8 @@ from zarr.core.buffer import (
 from zarr.core.chunk_grids import ChunkGrid
 from zarr.core.chunk_utils import (
     ChunkTransform,
+    _ReadTargets,
+    _RowRuns,
     decode_and_scatter_chunk,
     encode_or_elide_chunk,
     evolve_codecs,
@@ -64,8 +66,6 @@ from zarr.core.indexing import (
     SelectorTuple,
     SliceDimIndexer,
     _lexicographic_order,
-    _RowRuns,
-    _RowTargets,
     colexicographic_order_coords,
     get_indexer,
     lexicographic_order_coords,
@@ -545,9 +545,7 @@ class ShardingCodec(
     def codec_pipeline(self) -> CodecPipeline:
         return get_pipeline_class().from_codecs(self.codecs)
 
-    def _get_inner_pipeline(
-        self, shard_spec: ArraySpec, pipeline_class: type[CodecPipeline] | None = None
-    ) -> CodecPipeline:
+    def _get_inner_pipeline(self, shard_spec: ArraySpec) -> CodecPipeline:
         """The nested pipeline for inner-chunk IO, evolved against the inner
         chunk spec.
 
@@ -574,22 +572,12 @@ class ShardingCodec(
         if cache is None:
             cache = {}
             object.__setattr__(self, "_inner_pipeline_cache", cache)
-        key = (
-            pipeline_class or get_pipeline_class(),
-            zarr_config.get("codec_pipeline.batch_size"),
-            shard_spec,
-        )
+        key = (get_pipeline_class(), zarr_config.get("codec_pipeline.batch_size"), shard_spec)
         pipeline = cache.get(key)
         if pipeline is None:
             chunk_spec = self._get_chunk_spec(shard_spec)
-            inner = (
-                self.codec_pipeline
-                if pipeline_class is None
-                else pipeline_class.from_codecs(self.codecs)
-            )
-            pipeline = inner.evolve_from_array_spec(chunk_spec)
-            # The configured class can change while constructing an ordinary
-            # pipeline. Never cache it under a different class for packed reads.
+            pipeline = self.codec_pipeline.evolve_from_array_spec(chunk_spec)
+            # Configuration can change between key creation and pipeline construction.
             if type(pipeline) is key[0]:
                 cache[key] = pipeline
         return pipeline
@@ -1111,10 +1099,7 @@ class ShardingCodec(
             elif isinstance(inner, ArrayBytesCodecPartialDecodeMixin):
                 return False
         # A nested shard could decode unrequested chunks inside the gap.
-        # Subclasses may also expect only ordinary slice selections.
-        if type(self) is not ShardingCodec or any(
-            isinstance(c, ShardingCodec) for c in self.codecs
-        ):
+        if any(isinstance(c, ShardingCodec) for c in self.codecs):
             return False
         rows = self.chunk_shape[0]
         # Spans arrive in order. The combined group must fit in the inner
@@ -1125,14 +1110,12 @@ class ShardingCodec(
         )
 
     def _partial_output(
-        self, selection: SelectorTuple, spec: ArraySpec
+        self, selection: SelectorTuple | _RowRuns, spec: ArraySpec
     ) -> tuple[Indexer, NDBuffer, list[ChunkProjection]]:
         """Load each touched chunk once and scatter only the requested rows."""
         if isinstance(selection, _RowRuns):
             origin = selection.spans[0][0]
             key: Selection = (slice(origin, selection.spans[-1][1]),)
-        elif isinstance(selection, _RowTargets):
-            raise TypeError("Row targets are output selections")
         else:
             key = selection
         indexer = get_indexer(
@@ -1142,12 +1125,6 @@ class ShardingCodec(
         shape = indexer.shape
         if isinstance(selection, _RowRuns):
             shape = (selection.size, *shape[1:])
-            for i, proj in enumerate(indexed):
-                dst = cast("tuple[slice, ...]", proj.out_selection)
-                targets = _RowTargets(
-                    selection, origin + dst[0].start, origin + dst[0].stop, dst[1:]
-                )
-                indexed[i] = proj._replace(out_selection=targets)
         out = spec.prototype.nd_buffer.empty(
             shape=shape, dtype=spec.dtype.to_native_dtype(), order=spec.order
         )
@@ -1156,7 +1133,7 @@ class ShardingCodec(
     async def _decode_partial_single(
         self,
         byte_getter: ByteGetter,
-        selection: SelectorTuple,
+        selection: SelectorTuple | _RowRuns,
         shard_spec: ArraySpec,
     ) -> NDBuffer | None:
         chunks_per_shard = self._get_chunks_per_shard(shard_spec)
@@ -1190,24 +1167,20 @@ class ShardingCodec(
         shard_dict = shard_dict_maybe
 
         # decoding chunks and writing them into the output buffer
-        pipeline = (
-            self._get_inner_pipeline(shard_spec, selection.pipeline_class)
-            if isinstance(selection, _RowRuns)
-            else self._get_inner_pipeline(shard_spec)
-        )
-        await pipeline.read(
-            [
-                (
-                    _ShardingByteGetter(shard_dict, chunk_coords),
-                    chunk_spec,
-                    chunk_selection,
-                    out_selection,
-                    is_complete_shard,
-                )
-                for chunk_coords, chunk_selection, out_selection, is_complete_shard in indexed_chunks
-            ],
-            out,
-        )
+        batch = [
+            (_ShardingByteGetter(shard_dict, coords), chunk_spec, src, dst, complete)
+            for coords, src, dst, complete in indexed_chunks
+        ]
+        if isinstance(selection, _RowRuns):
+            await selection.pipeline._execute_read(
+                [
+                    (getter, spec, src, _ReadTargets([(out, selection, dst, ())]), complete)
+                    for getter, spec, src, dst, complete in batch
+                ],
+                None,
+            )
+        else:
+            await self._get_inner_pipeline(shard_spec).read(batch, out)
 
         if hasattr(indexer, "sel_shape"):
             return out.reshape(indexer.sel_shape)
@@ -1349,7 +1322,7 @@ class ShardingCodec(
     def _decode_partial_sync(
         self,
         byte_getter: Any,
-        selection: SelectorTuple,
+        selection: SelectorTuple | _RowRuns,
         shard_spec: ArraySpec,
     ) -> NDBuffer | None:
         """Sync equivalent of `_decode_partial_single`.
@@ -1416,7 +1389,9 @@ class ShardingCodec(
                 out,
                 chunk_spec=chunk_spec,
                 chunk_selection=chunk_selection,
-                out_selection=out_selection,
+                out_selection=_ReadTargets([(out, selection, out_selection, ())])
+                if isinstance(selection, _RowRuns)
+                else out_selection,
                 drop_axes=(),
                 decode=inner_transform.decode_chunk,
             )
@@ -1558,8 +1533,6 @@ class ShardingCodec(
         The partial-decode paths apply the inverse reshape, to
         ``indexer.sel_shape``, on the way out.
         """
-        if isinstance(selection, _RowRuns | _RowTargets):
-            raise TypeError("Row groups are read-only")
         shard_shape = shard_spec.shape
         indexer = get_indexer(
             selection,
