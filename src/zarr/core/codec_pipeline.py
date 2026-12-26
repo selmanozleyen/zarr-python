@@ -119,6 +119,21 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_pool_after_fork)
 
 
+def _preserve_decoded[T: Buffer | NDBuffer](chunks: Iterable[T | None]) -> Iterable[T | None]:
+    """Keep streaming results valid when the next codec collects its inputs."""
+    if type(chunks) in (list, tuple):
+        return chunks
+
+    from zarr.core.buffer import Buffer
+
+    def snapshot(chunk: T) -> T:
+        if isinstance(chunk, Buffer):
+            return chunk.from_array_like(chunk.as_array_like().copy())
+        return chunk.copy()
+
+    return (None if chunk is None else snapshot(chunk) for chunk in chunks)
+
+
 def _unzip2[T, U](iterable: Iterable[tuple[T, U]]) -> tuple[list[T], list[U]]:
     out0: list[T] = []
     out1: list[U] = []
@@ -706,17 +721,17 @@ class BatchedCodecPipeline(CodecPipeline):
 
         for bb_codec, chunk_spec_batch in bb_codecs_with_spec[::-1]:
             chunk_bytes_batch = await bb_codec.decode(
-                zip(chunk_bytes_batch, chunk_spec_batch, strict=False)
+                zip(_preserve_decoded(chunk_bytes_batch), chunk_spec_batch, strict=False)
             )
 
         ab_codec, chunk_spec_batch = ab_codec_with_spec
         chunk_array_batch = await ab_codec.decode(
-            zip(chunk_bytes_batch, chunk_spec_batch, strict=False)
+            zip(_preserve_decoded(chunk_bytes_batch), chunk_spec_batch, strict=False)
         )
 
         for aa_codec, chunk_spec_batch in aa_codecs_with_spec[::-1]:
             chunk_array_batch = await aa_codec.decode(
-                zip(chunk_array_batch, chunk_spec_batch, strict=False)
+                zip(_preserve_decoded(chunk_array_batch), chunk_spec_batch, strict=False)
             )
 
         return chunk_array_batch
@@ -831,7 +846,7 @@ class BatchedCodecPipeline(CodecPipeline):
     ) -> Iterable[NDBuffer | None]:
         output: list[NDBuffer | None] = []
         for batch_info in batched(chunk_bytes_and_specs, self.batch_size):
-            output.extend(await self.decode_batch(batch_info))
+            output.extend(_preserve_decoded(await self.decode_batch(batch_info)))
         return output
 
     async def encode(
