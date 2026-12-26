@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
     from zarr.types import AnyArray
 
-pytest.importorskip("zarr_indexing")
+pytest.importorskip("zarr_indexing", minversion="0.3.0")
 
 
 pytestmark = pytest.mark.filterwarnings(

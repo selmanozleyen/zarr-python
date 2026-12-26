@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 from math import prod
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import numpy as np
+from packaging.version import Version
 
 from zarr.core.array import Array, AsyncArray
 from zarr.core.buffer import default_buffer_prototype
@@ -19,6 +21,17 @@ if TYPE_CHECKING:
     from zarr_indexing.boundary import SelectionMode
 
     from zarr.core.indexing import Indexer
+
+
+_MIN_INDEXING_VERSION = Version("0.3.0")
+_INSTALL_HINT = f"Install zarr-indexing>={_MIN_INDEXING_VERSION} to use .lazy"
+
+
+@cache
+def _check_indexing_version(installed: str) -> None:
+    # Earlier releases can silently wrap out-of-bounds unsigned indices.
+    if Version(installed) < _MIN_INDEXING_VERSION:
+        raise AttributeError(f"{_INSTALL_HINT} (found {installed})")
 
 
 def _check_key(key: Any, array_types: tuple[type, ...]) -> None:
@@ -56,7 +69,8 @@ class _View:
         except ModuleNotFoundError as e:
             if e.name not in {"zarr_indexing", "zarr_indexing.boundary"}:
                 raise
-            raise AttributeError("Install zarr-indexing>=0.3.0 to use .lazy") from e
+            raise AttributeError(_INSTALL_HINT) from e
+        _check_indexing_version(zarr_indexing.__version__)
         if type(source) is Array:
             source = source.async_array
         if type(source) is not AsyncArray:
