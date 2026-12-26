@@ -359,6 +359,20 @@ This example shows how the CacheStore can significantly reduce access times for 
 data reads, particularly important when working with remote data sources. The dual-store
 architecture allows for flexible cache persistence and management.
 
+## Reading intervals
+
+With a version of `zarr-indexing` that provides `Intervals`, pass half-open runs
+to `.oindex`. For example, `runs = Intervals(lo=[7, 1], hi=[9, 4])` selects
+positions `7, 8, 1, 2, 3` in that order. Both `a.oindex[runs]` and
+`a.lazy.oindex[runs].result()` use the same orthogonal read path. Runs are
+split at chunk boundaries. A chunk containing several pieces can require
+temporary integer indices for those pieces. Contiguous output positions use
+a slice. Revisiting chunks out of order can require both source and output
+indices for every selected element, retained together until the read finishes.
+A single contiguous run stays compact on reversed or strided views. Multiple
+runs on these views can require indices for the whole axis.
+Interval writes are unsupported.
+
 ## Lazy indexing
 
 The experimental `.lazy` accessor lets you slice a read-only view several times before
