@@ -118,8 +118,10 @@ the cancellation behavior of their own `read`. If it leaves background writes
 running, wait for them to finish before reusing the buffers.
 
 With finite concurrency, `read_many` limits active reads and the number of
-batches waiting for placement in the built-in pipelines. Batched uses
-`async.concurrency` and `codec_pipeline.batch_size`. Fused uses
+batches waiting for placement in the built-in pipelines. Batched runs up to
+`async.concurrency` groups of at most `codec_pipeline.batch_size` chunks.
+The same concurrency setting applies inside each group, so two groups of
+two chunks can issue four concurrent GETs with concurrency set to two. Fused uses
 `codec_pipeline.max_workers` for synchronous reads. On async stores it uses
 `async.concurrency` for chunk fetches and allows one extra full chunk per
 synchronous decode worker.
