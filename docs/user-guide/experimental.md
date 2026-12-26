@@ -125,9 +125,12 @@ of it in several outputs. For partial decoding, they can combine identical
 slices and overlapping or adjacent ranges of complete rows. A complete row
 covers the full stored width, including any padding at the array edge.
 
-With a single level of sharding, ranges separated by a gap within one inner
-chunk row can share a read and decode. The built-in pipelines pack the selected
-rows into a temporary buffer, leaving gaps out and storing overlaps once.
+With a single level of sharding, disjoint ranges can share a read and decode
+when the combined range touches no more inner chunk rows than one of the
+inputs. This also applies when extending a packed group, so a sequence of
+short reads across chunk boundaries cannot chain into a full-shard read.
+The built-in pipelines pack selected rows into a temporary buffer, leaving
+gaps out and storing overlaps once.
 Partial bytes reads that require byte swapping keep disjoint runs separate
 to avoid copying unselected rows. Separate reads can repeat shard index reads.
 Array-valued selections can also repeat work, even for identical views. A custom pipeline that

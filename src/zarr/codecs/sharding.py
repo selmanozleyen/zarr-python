@@ -1099,7 +1099,7 @@ class ShardingCodec(
 
         return out
 
-    def _can_pack_rows(self, stop: int, start: int, spec: ArraySpec) -> bool:
+    def _can_pack_rows(self, group: slice, span: slice, spec: ArraySpec) -> bool:
         # A partial decoder could materialize every row in the gap.
         if len(self.codecs) == 1:
             inner = self.codecs[0]
@@ -1116,7 +1116,12 @@ class ShardingCodec(
         ):
             return False
         rows = self.chunk_shape[0]
-        return (stop - 1) // rows == start // rows
+        # Spans arrive in order. The combined group must fit in the inner
+        # chunk rows of one input, even when successive spans cross boundaries.
+        return bool(
+            group.start // rows == span.start // rows
+            or (group.stop - 1) // rows == (span.stop - 1) // rows
+        )
 
     def _partial_output(
         self, selection: SelectorTuple, spec: ArraySpec

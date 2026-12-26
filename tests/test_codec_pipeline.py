@@ -225,6 +225,11 @@ async def test_read_many_outputs_and_statuses(pipeline_class: str, use_default: 
         ((128,), [0, 32, 16], 16, 2),  # touching spans
         ((128,), [12, 1, 12], 2, 2),  # one index and one payload in inner chunk 0
         ((128,), [17, 1], 2, 4),  # separate inner chunks
+        # Each pair crosses a boundary. Packing across every gap would
+        # retain the entire shard, even with one worker.
+        ((128,), [15, 31, 47, 63, 79, 95, 111], 2, 14),
+        # Once a gap is packed, adjacent extensions must obey the same bound.
+        ((128,), [0, 15, 17, 19, 21, 23, 25, 27, 29, 31], 2, 4),
         (None, [12, 1], 2, 2),  # the bytes codec keeps disjoint ranges separate
     ],
 )

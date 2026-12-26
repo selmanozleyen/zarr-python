@@ -732,11 +732,9 @@ def _plan_reads(
             if pos == 0 or (
                 span is not None
                 and rows is not None
-                and span.start > rows.stop
+                and (span.start > rows.stop or (runs is not None and span.stop > rows.stop))
                 and not (
-                    pack_rows
-                    and partial is not None
-                    and partial._can_pack_rows(rows.stop, span.start, spec)
+                    pack_rows and partial is not None and partial._can_pack_rows(rows, span, spec)
                 )
             ):
                 rows = span
