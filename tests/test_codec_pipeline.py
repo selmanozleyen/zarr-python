@@ -16,7 +16,7 @@ from zarr.abc.codec import ReadRequest
 from zarr.codecs import BytesCodec, CastValue, GzipCodec, TransposeCodec
 from zarr.core.array import _get_chunk_spec
 from zarr.core.buffer.core import default_buffer_prototype
-from zarr.core.codec_pipeline import codecs_from_list
+from zarr.core.codec_pipeline import codecs_from_list, read_many
 from zarr.core.config import config as zarr_config
 from zarr.core.indexing import BasicIndexer, OrthogonalIndexer
 from zarr.storage import MemoryStore
@@ -128,7 +128,7 @@ async def test_batched_decode_reused_buffer(stage: str) -> None:
         # Separate one-chunk requests can now share a full decode batch.
         keys = [slice(0, 2), slice(4, 6)]
         requests = _requests(a, keys)
-        await a.async_array.codec_pipeline.read_many(requests)
+        await read_many(a.async_array.codec_pipeline, requests)
         for request, key in zip(requests, keys, strict=True):
             np.testing.assert_array_equal(request.out.as_numpy_array(), data[key])
 
@@ -221,18 +221,30 @@ def _requests(a: Any, keys: Sequence[Selector]) -> list[ReadRequest]:
     return [request(key) for key in keys]
 
 
-@pytest.mark.parametrize("use_default", [False, True])
-async def test_read_many_outputs_and_statuses(pipeline_class: str, use_default: bool) -> None:
-    from zarr.abc.codec import CodecPipeline
+async def test_optional_read_many_propagates_errors() -> None:
+    class ExternalPipeline:
+        async def read(self, *args: Any, **kwargs: Any) -> Never:
+            pytest.fail("must not retry a failed batch")
+
+        async def read_many(self, requests: Sequence[ReadRequest]) -> Never:
+            raise AttributeError("failed inside the pipeline")
+
+    a = zarr.create_array({}, data=np.arange(4), chunks=(2,))
+    with pytest.raises(AttributeError, match="failed inside the pipeline"):
+        await read_many(ExternalPipeline(), _requests(a, [slice(0, 1), slice(1, 2)]))
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_read_many_outputs_and_statuses(pipeline_class: str, read_only: bool) -> None:
+    from types import SimpleNamespace
 
     a = zarr.create_array({}, shape=(6,), chunks=(2,), dtype="i4", fill_value=-1)
     a[:2] = [3, 5]
     requests = _requests(a, [slice(1, 5), slice(0, 2), slice(3, 3)])
-    pipeline = a.async_array.codec_pipeline
-    if use_default:
-        results = await CodecPipeline.read_many(pipeline, requests)
-    else:
-        results = await pipeline.read_many(requests)
+    # A third-party pipeline need not inherit from CodecPipeline.
+    builtin = a.async_array.codec_pipeline
+    pipeline = SimpleNamespace(read=builtin.read) if read_only else builtin
+    results = await read_many(pipeline, requests)
     assert [[r["status"] for r in group] for group in results] == [
         ["present", "missing", "missing"],
         ["present"],
@@ -240,7 +252,7 @@ async def test_read_many_outputs_and_statuses(pipeline_class: str, use_default: 
     ]
     for req, expected in zip(requests, [[5, -1, -1, -1], [3, 5], []], strict=True):
         np.testing.assert_array_equal(req.out.as_numpy_array(), expected)
-    assert await pipeline.read_many([]) == ()
+    assert await read_many(pipeline, []) == ()
 
 
 @pytest.mark.parametrize(("starts", "reads"), [([0, 64, 0, 64], 2), ([0, 32, 16], 1)])
@@ -262,7 +274,7 @@ async def test_read_many_partial_order(
 
     monkeypatch.setattr(store, "_supports_sync_io", False, raising=False)
     monkeypatch.setattr(store, "get", count)
-    results = await a.async_array.codec_pipeline.read_many(requests)
+    results = await read_many(a.async_array.codec_pipeline, requests)
     assert calls == 2 * reads  # One index and one data request per disjoint range.
     for req, key, result in zip(requests, keys, results, strict=True):
         assert result == ({"status": "present"},)
@@ -306,7 +318,7 @@ async def test_read_many_bounds_async_groups(
     ):
         keys = [slice(i, i + 1) for i in range(0, 64, 4)]
         requests = _requests(a, keys)
-        await a.async_array.codec_pipeline.read_many(requests)
+        await read_many(a.async_array.codec_pipeline, requests)
         assert fetched == placed == len(keys)
         for req, key in zip(requests, keys, strict=True):
             np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
@@ -350,7 +362,7 @@ async def test_read_many_async_workers_keep_reading(
         monkeypatch.setattr(a.store, "get", get)
         keys = [slice(i, i + 1) for i in range(0, 32, 4)]
         requests = _requests(a, keys)
-        await a.async_array.codec_pipeline.read_many(requests)
+        await read_many(a.async_array.codec_pipeline, requests)
         assert last.is_set()
         for key, req in zip(keys, requests, strict=True):
             np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
@@ -382,7 +394,7 @@ async def test_batched_partial_read_yields_to_cancellation(
         async def read() -> None:
             if many:
                 requests = _requests(a, [slice(0, 16), slice(16, 32)])
-                await a.async_array.codec_pipeline.read_many(requests)
+                await read_many(a.async_array.codec_pipeline, requests)
             else:
                 await a.async_array.getitem(slice(None))
 
@@ -422,7 +434,7 @@ async def test_read_many_stops_queued_reads(
         monkeypatch.setattr(a.store, "get", fail_async)
         monkeypatch.setattr(a.store, "get_sync", fail)
         with pytest.raises(failure):
-            await a.async_array.codec_pipeline.read_many(requests)
+            await read_many(a.async_array.codec_pipeline, requests)
         await asyncio.sleep(0)
         assert calls == ["c/0"]
 
@@ -471,7 +483,7 @@ async def test_read_many_cancel_during_copy(
         monkeypatch.setattr(a.store, "get_sync", get)
         monkeypatch.setattr(buffer, "__setitem__", copy)
         monkeypatch.setattr(_ReadTargets, "revoke", drain)
-        task = asyncio.create_task(a.async_array.codec_pipeline.read_many(reqs))
+        task = asyncio.create_task(read_many(a.async_array.codec_pipeline, reqs))
         try:
             assert await asyncio.to_thread(copying.wait, 5)
             if not fail_first:
@@ -496,7 +508,7 @@ async def test_read_many_async_store(pipeline_class: str, monkeypatch: pytest.Mo
     monkeypatch.setattr(a.store, "_supports_sync_io", False, raising=False)
     keys = [slice(3, 10), slice(1, 4), slice(8, 11)]
     requests = _requests(a, keys)
-    statuses = await a.async_array.codec_pipeline.read_many(requests)
+    statuses = await read_many(a.async_array.codec_pipeline, requests)
     assert [r["status"] for r in statuses[0]] == ["present", "missing", "present"]
     for key, req in zip(keys, requests, strict=True):
         np.testing.assert_array_equal(req.out.as_numpy_array(), data[key])
@@ -526,7 +538,7 @@ async def test_read_many_borrowed_results(pipeline_class: str) -> None:
     requests = _requests(a, [slice(0, 2), slice(2, 4)])
     cls = BatchedCodecPipeline if pipeline_class == pipeline_paths[0] else FusedCodecPipeline
     pipeline = cls.from_codecs([ScratchCodec()], batch_size=2)
-    await pipeline.read_many(requests)
+    await read_many(pipeline, requests)
     for i, request in enumerate(requests):
         np.testing.assert_array_equal(request.out.as_numpy_array(), data[2 * i : 2 * i + 2])
 
@@ -542,7 +554,7 @@ async def test_read_many_batched_ignores_fused_workers(monkeypatch: pytest.Monke
     )
     with zarr_config.set({"async.concurrency": None}):
         requests = _requests(a, [slice(0, 8), slice(8, 16)])
-        await pipeline.read_many(requests)
+        await read_many(pipeline, requests)
     np.testing.assert_array_equal(np.concatenate([r.out.as_numpy_array() for r in requests]), data)
 
 
@@ -551,7 +563,7 @@ async def test_read_many_repeated_indices(pipeline_class: str) -> None:
     a = zarr.create_array({}, data=data, chunks=(4,), shards=(16,), compressors=None)
     repeated = np.tile(np.arange(16), 8)
     requests = _requests(a, [repeated] * 3)
-    await a.async_array.codec_pipeline.read_many(requests)
+    await read_many(a.async_array.codec_pipeline, requests)
     for request in requests:
         np.testing.assert_array_equal(request.out.as_numpy_array(), data[repeated])
 
@@ -617,7 +629,7 @@ async def test_read_many_no_late_writes(
     monkeypatch.setattr(store, "get", delayed)
     monkeypatch.setattr(store, "get_sync", blocking)
     with zarr_config.set({"codec_pipeline.max_workers": 2, "async.concurrency": 2}):
-        task = asyncio.create_task(a.async_array.codec_pipeline.read_many(requests))
+        task = asyncio.create_task(read_many(a.async_array.codec_pipeline, requests))
         try:
             assert await asyncio.to_thread(started.wait, 5)
             if cancel:
@@ -658,7 +670,7 @@ async def test_fused_read_many_mixed_getters(
             batch[async_start::2] = other.batch_info[async_start::2]
             requests[i] = requests[i]._replace(batch_info=batch)
 
-        results = await pipeline.read_many(requests)
+        results = await read_many(pipeline, requests)
         assert results == tuple(({"status": "present"},) * len(r.batch_info) for r in requests)
         expected = np.arange(1, 5)
         expected[async_start::2] += 10
@@ -694,7 +706,7 @@ async def test_fused_read_many_rechecks_mode_between_groups(
         monkeypatch.setattr(c.store, "get_sync", lambda *a, **kw: pytest.fail("async-only store"))
         monkeypatch.setattr(c.store, "get", overlap)
         requests = [_requests(v, [slice(i, i + 1)])[0] for i, v in enumerate((a, b, c, c))]
-        await a.async_array.codec_pipeline.read_many(requests)
+        await read_many(a.async_array.codec_pipeline, requests)
         np.testing.assert_array_equal(
             np.concatenate([r.out.as_numpy_array() for r in requests]), np.arange(1, 5)
         )
@@ -715,7 +727,7 @@ async def test_pipeline_private_name_collision(pipeline_class: str) -> None:
     pipeline = CustomBatched if "Batched" in pipeline_class else CustomFused
     custom = pipeline.from_codecs([BytesCodec()])
     requests = _requests(a, [slice(0, 1), slice(1, 2)])
-    await custom.read_many(requests)
+    await read_many(custom, requests)
     for i, req in enumerate(requests):
         np.testing.assert_array_equal(req.out.as_numpy_array(), [i])
 
@@ -752,7 +764,7 @@ async def test_read_many_uses_fused_workers(
             return decode(*args, **kwargs)
 
         monkeypatch.setattr(zarr.codecs.ZstdCodec, "_decode_sync", concurrent)
-        await a.async_array.codec_pipeline.read_many(requests)
+        await read_many(a.async_array.codec_pipeline, requests)
 
 
 # ---------------------------------------------------------------------------
