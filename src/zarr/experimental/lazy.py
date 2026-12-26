@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from zarr_indexing import IndexTransform
     from zarr_indexing.boundary import SelectionMode
 
+    from zarr.core.buffer import NDBuffer
     from zarr.core.indexing import Indexer
 
 
@@ -196,6 +197,12 @@ class _View:
         )
         await self._source._get_selection(indexer, prototype=prototype, out=out)
 
+        return self._result(indexer, axes, reverse, out)
+
+    def _result(
+        self, indexer: Indexer, axes: list[int], reverse: list[int], out: NDBuffer
+    ) -> npt.NDArray[Any]:
+        """Restore the view's axes after the native read."""
         values = out.as_numpy_array()
         if axes != sorted(axes):
             values = values.transpose(np.argsort(axes))
