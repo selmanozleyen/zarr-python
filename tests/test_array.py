@@ -2758,3 +2758,24 @@ async def test_create_array_huge_chunk_count() -> None:
     arr = await create_array(store={}, shape=(2**62,), chunks=(1,), dtype="int32")
     assert arr.shape == (2**62,)
     assert arr.chunks == (1,)
+
+
+@pytest.mark.parametrize("version", ["0.2.1", "0.3.0rc1"])
+def test_lazy_with_old_zarr_indexing(version: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    indexing = pytest.importorskip("zarr_indexing")
+    monkeypatch.setattr(indexing, "__version__", version)
+    a = zarr.create_array({}, data=np.arange(3))
+    for source in (a, a.async_array):
+        with pytest.raises(AttributeError, match=r"Install zarr-indexing>=0\.3\.0") as error:
+            _ = source.lazy
+        assert version in str(error.value)
+    np.testing.assert_array_equal(a[:], np.arange(3))
+
+
+def test_lazy_without_zarr_indexing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "zarr_indexing", None)
+    a = zarr.create_array({}, data=np.arange(3))
+    with pytest.raises(AttributeError, match="Install zarr-indexing"):
+        _ = a.lazy
+    assert not hasattr(a.async_array, "lazy")
+    np.testing.assert_array_equal(a[:], np.arange(3))

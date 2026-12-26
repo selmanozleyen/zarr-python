@@ -358,3 +358,30 @@ print(f"Cache contains {info['cached_keys']} keys with {info['current_size']} by
 This example shows how the CacheStore can significantly reduce access times for repeated
 data reads, particularly important when working with remote data sources. The dual-store
 architecture allows for flexible cache persistence and management.
+
+## Lazy indexing
+
+The experimental `.lazy` accessor lets you slice a read-only view several times before
+reading any chunks. It is available on `Array` and `AsyncArray` when you install
+`zarr-indexing` with `pip install 'zarr-indexing>=0.3.0'`. Ordinary indexing still reads eagerly.
+
+```python test="true" session="lazy"
+import numpy as np
+import zarr
+
+a = zarr.create_array({}, data=np.arange(100), chunks=(10,))
+view = a.lazy[10:90][2:5]
+assert view.shape == (3,)
+np.testing.assert_array_equal(view.result(), [12, 13, 14])
+```
+
+Here `zarr-indexing` composes the slices. Calling `.result()` reads the equivalent of
+`a[12:15]` through the array's existing codec pipeline. A selection can still require
+multiple storage requests. Each call reads the current data. Scalar selections return
+zero-dimensional NumPy arrays.
+
+Use `[]` for basic indexing, `.oindex` for orthogonal indexing and `.vindex` for
+coordinate arrays or masks. Materialize array-valued indices before using them.
+For an `Array`, `np.asarray(view)` also reads the selection. For an `AsyncArray`,
+use `await view.result()` on the calling event loop. Array subclasses must provide
+their own accessor.
