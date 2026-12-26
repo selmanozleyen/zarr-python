@@ -136,7 +136,7 @@ from zarr_metadata._pydantic_schema import (
     ZarrV3GroupMetadataJSON as _ZarrV3GroupMetadataSchema,
 )
 from zarr_metadata._sentinel import UNSET
-from zarr_metadata.definition._context import scoped
+from zarr_metadata.definition._context import require_context
 from zarr_metadata.definition._definition import Context
 from zarr_metadata.definition._scope import ScopeConflictError
 from zarr_metadata.v2.definition import CORE_V2_CONTEXT, ZarrV2Context
@@ -298,7 +298,7 @@ def _context_of(validation_context: object, default: _C, key: str) -> _C | None:
     misspelled key is not read as no scope at all.
     """
     if _is_context(validation_context):
-        return scoped(validation_context, default)
+        return require_context(validation_context, type(default))
     if not is_object(validation_context):
         return None
     unknown = [
@@ -322,7 +322,7 @@ def _context_of(validation_context: object, default: _C, key: str) -> _C | None:
             f"{key}: the context to read in is a ZarrV3Context or a ZarrV2Context, got {context!r}"
         )
         raise TypeError(msg)
-    return scoped(context, default)
+    return require_context(context, type(default))
 
 
 ZarrV3ArrayMetadataField = Annotated[
@@ -481,7 +481,9 @@ class InScope:
         cls: type[Any] = source
         document = handler.generate_schema(schema)
         return core_schema.no_info_before_validator_function(
-            _read_in(cls, cls.from_json, cls.refined_in, scoped(self.context, default)),
+            _read_in(
+                cls, cls.from_json, cls.refined_in, require_context(self.context, type(default))
+            ),
             core_schema.is_instance_schema(cls),
             json_schema_input_schema=document,
             serialization=core_schema.plain_serializer_function_ser_schema(

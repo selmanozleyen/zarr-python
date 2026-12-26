@@ -55,6 +55,7 @@ from zarr_metadata.model import (
     read_group_metadata_v3,
 )
 from zarr_metadata.problems import MetadataValidationError, ValidationProblem
+from zarr_metadata.v2.definition import CORE_V2_CONTEXT
 from zarr_metadata.v3._definition import variable_length
 from zarr_metadata.v3.array import ZarrV3ArrayMetadataJSON
 from zarr_metadata.v3.codec.gzip import GZIP_CODEC
@@ -406,18 +407,43 @@ _ACME_TEXT_CONTEXT = CORE_AND_EXTENSIONS_CONTEXT.union(
     [
         (
             ZarrV3ArrayMetadata,
-            None,
+            CORE_AND_EXTENSIONS_CONTEXT,
             {},
             {"chunk_grid": _grid(), "fill_value": 0, "codecs": (_LITTLE_BYTES,)},
         ),
-        (ZarrV3ArrayMetadata, None, {"shape": (4, 0)}, {"chunk_grid": _grid(4, 1)}),
-        (ZarrV3ArrayMetadata, None, {"data_type": "bool"}, {"fill_value": False}),
-        (ZarrV3ArrayMetadata, None, {"data_type": "float32"}, {"fill_value": 0.0}),
-        (ZarrV3ArrayMetadata, None, {"data_type": "complex64"}, {"fill_value": (0.0, 0.0)}),
-        (ZarrV3ArrayMetadata, None, {"data_type": "r16"}, {"fill_value": (0, 0)}),
         (
             ZarrV3ArrayMetadata,
-            None,
+            CORE_AND_EXTENSIONS_CONTEXT,
+            {"shape": (4, 0)},
+            {"chunk_grid": _grid(4, 1)},
+        ),
+        (
+            ZarrV3ArrayMetadata,
+            CORE_AND_EXTENSIONS_CONTEXT,
+            {"data_type": "bool"},
+            {"fill_value": False},
+        ),
+        (
+            ZarrV3ArrayMetadata,
+            CORE_AND_EXTENSIONS_CONTEXT,
+            {"data_type": "float32"},
+            {"fill_value": 0.0},
+        ),
+        (
+            ZarrV3ArrayMetadata,
+            CORE_AND_EXTENSIONS_CONTEXT,
+            {"data_type": "complex64"},
+            {"fill_value": (0.0, 0.0)},
+        ),
+        (
+            ZarrV3ArrayMetadata,
+            CORE_AND_EXTENSIONS_CONTEXT,
+            {"data_type": "r16"},
+            {"fill_value": (0, 0)},
+        ),
+        (
+            ZarrV3ArrayMetadata,
+            CORE_AND_EXTENSIONS_CONTEXT,
             {
                 "data_type": {
                     "name": "numpy.datetime64",
@@ -428,7 +454,7 @@ _ACME_TEXT_CONTEXT = CORE_AND_EXTENSIONS_CONTEXT.union(
         ),
         (
             ZarrV3ArrayMetadata,
-            None,
+            CORE_AND_EXTENSIONS_CONTEXT,
             {
                 "data_type": {
                     "name": "struct",
@@ -444,13 +470,13 @@ _ACME_TEXT_CONTEXT = CORE_AND_EXTENSIONS_CONTEXT.union(
         ),
         (
             ZarrV3ArrayMetadata,
-            None,
+            CORE_AND_EXTENSIONS_CONTEXT,
             {"data_type": "string"},
             {"fill_value": "", "codecs": ({"name": "vlen-utf8"},)},
         ),
         (
             ZarrV3ArrayMetadata,
-            None,
+            CORE_AND_EXTENSIONS_CONTEXT,
             {"data_type": "bytes"},
             {"fill_value": "", "codecs": ({"name": "vlen-bytes"},)},
         ),
@@ -474,20 +500,25 @@ _ACME_TEXT_CONTEXT = CORE_AND_EXTENSIONS_CONTEXT.union(
         ),
         (
             ZarrV3ArrayMetadata,
-            None,
+            CORE_AND_EXTENSIONS_CONTEXT,
             {"shape": (4,), "chunk_grid": _grid(2), "data_type": "bool", "fill_value": True},
             {"chunk_grid": _grid(2), "fill_value": True},
         ),
-        (ZarrV2ArrayMetadata, None, {}, {"chunks": (), "fill_value": 0}),
-        (ZarrV2ArrayMetadata, None, {"shape": (0, 3)}, {"chunks": (1, 3)}),
-        (ZarrV2ArrayMetadata, None, {"shape": (4,), "chunks": (2,)}, {"chunks": (2,)}),
-        (ZarrV2ArrayMetadata, None, {"dtype": "|b1"}, {"fill_value": False}),
-        (ZarrV2ArrayMetadata, None, {"dtype": "<c8"}, {"fill_value": (0.0, 0.0)}),
-        (ZarrV2ArrayMetadata, None, {"dtype": "|V2"}, {"fill_value": "AAA="}),
-        (ZarrV2ArrayMetadata, None, {"dtype": "<U2"}, {"fill_value": ""}),
-        (ZarrV2ArrayMetadata, None, {"dtype": "<M8[s]"}, {"fill_value": "NaT"}),
-        (ZarrV2ArrayMetadata, None, {"dtype": "|O"}, {"fill_value": None}),
-        (ZarrV2ArrayMetadata, None, {"dtype": "|b1", "fill_value": True}, {"fill_value": True}),
+        (ZarrV2ArrayMetadata, CORE_V2_CONTEXT, {}, {"chunks": (), "fill_value": 0}),
+        (ZarrV2ArrayMetadata, CORE_V2_CONTEXT, {"shape": (0, 3)}, {"chunks": (1, 3)}),
+        (ZarrV2ArrayMetadata, CORE_V2_CONTEXT, {"shape": (4,), "chunks": (2,)}, {"chunks": (2,)}),
+        (ZarrV2ArrayMetadata, CORE_V2_CONTEXT, {"dtype": "|b1"}, {"fill_value": False}),
+        (ZarrV2ArrayMetadata, CORE_V2_CONTEXT, {"dtype": "<c8"}, {"fill_value": (0.0, 0.0)}),
+        (ZarrV2ArrayMetadata, CORE_V2_CONTEXT, {"dtype": "|V2"}, {"fill_value": "AAA="}),
+        (ZarrV2ArrayMetadata, CORE_V2_CONTEXT, {"dtype": "<U2"}, {"fill_value": ""}),
+        (ZarrV2ArrayMetadata, CORE_V2_CONTEXT, {"dtype": "<M8[s]"}, {"fill_value": "NaT"}),
+        (ZarrV2ArrayMetadata, CORE_V2_CONTEXT, {"dtype": "|O"}, {"fill_value": None}),
+        (
+            ZarrV2ArrayMetadata,
+            CORE_V2_CONTEXT,
+            {"dtype": "|b1", "fill_value": True},
+            {"fill_value": True},
+        ),
     ],
 )
 def test_create_default_derives_the_members_not_given(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import threading
 import warnings
+import weakref
 from collections import defaultdict
 from collections.abc import Mapping
 from importlib.metadata import entry_points as get_entry_points
@@ -263,7 +264,9 @@ class Registry[T](dict[str, type[T]]):
 
 
 _codec_registries: dict[str, Registry[Codec]] = defaultdict(Registry)
-_read_many_pipelines: list[type[SupportsReadMany]] = []
+_read_many_pipelines: weakref.WeakValueDictionary[int, type[SupportsReadMany]] = (
+    weakref.WeakValueDictionary()
+)
 _pipeline_registry: Registry[CodecPipeline] = Registry()
 _buffer_registry: Registry[Buffer] = Registry()
 _ndbuffer_registry: Registry[NDBuffer] = Registry()
@@ -374,12 +377,11 @@ def register_read_many(pipe_cls: type[SupportsReadMany]) -> None:
     """
     if "read_many" not in vars(pipe_cls) or not callable(getattr(pipe_cls, "read_many", None)):
         raise TypeError("The pipeline class must define its own read_many method")
-    if not any(cls is pipe_cls for cls in _read_many_pipelines):
-        _read_many_pipelines.append(pipe_cls)
+    _read_many_pipelines[id(pipe_cls)] = pipe_cls
 
 
 def _supports_read_many(pipeline: object) -> TypeGuard[SupportsReadMany]:
-    return any(type(pipeline) is cls for cls in _read_many_pipelines)
+    return _read_many_pipelines.get(id(type(pipeline))) is type(pipeline)
 
 
 def register_ndbuffer(cls: type[NDBuffer], qualname: str | None = None) -> None:

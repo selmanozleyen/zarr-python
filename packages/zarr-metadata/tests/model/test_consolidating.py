@@ -44,7 +44,7 @@ INLINE: dict[str, Any] = {"kind": "inline", "must_understand": False}
 
 
 def _consolidated(
-    context: ZarrV3Context | None = None, **entries: object
+    context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT, **entries: object
 ) -> ZarrV3ConsolidatedMetadata:
     """The consolidated metadata that lists `entries`, read in `context`."""
     return ZarrV3ConsolidatedMetadata({**INLINE, "metadata": entries}, context=context)
@@ -114,7 +114,7 @@ def _documents(value: object) -> object:
 def test_documents_as_written_and_pickle() -> None:
     """Consolidated metadata built from models writes each child's document as the child wrote it, and so does a group it is given to. Both pickle like any other model."""
     child = ZarrV3ArrayMetadata({**ARRAY, "data_type": {"name": "uint8"}})
-    held = _consolidated(None, a=child)
+    held = _consolidated(CORE_AND_EXTENSIONS_CONTEXT, a=child)
     assert held.to_json()["metadata"]["a"] == child.to_json()
     group = ZarrV3GroupMetadata.create_default(consolidated_metadata=held)
     written = cast("Any", group.to_json())["consolidated_metadata"]

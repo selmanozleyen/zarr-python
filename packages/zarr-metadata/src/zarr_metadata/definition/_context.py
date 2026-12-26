@@ -248,15 +248,9 @@ def refuse_others(contexts: Iterable[object], scope: type[ZarrV2Context | ZarrV3
 C = TypeVar("C", bound=Context)
 
 
-def scoped(context: object, default: C) -> C:
-    """The scope for a reader of `default`'s format: `context`, or `default` when `context` is None. Raises `TypeError` for anything else, such as a scope of the other format, or a value that is not one of this package's scopes."""
-    if context is None:
-        return default
-    if not isinstance(context, type(default)):
-        msg = (
-            f"a v{default.zarr_format} document is read in a scope of that format, a "
-            f"{type(default).__name__}, got {described(context)}"
-        )
+def require_context(context: object, expected: type[C]) -> C:
+    if not isinstance(context, expected):
+        msg = f"context: expected a {expected.__name__}, got {described(context)}"
         raise TypeError(msg)
     return context
 
@@ -270,7 +264,7 @@ __all__ = [
     "filed",
     "joined_tables",
     "refuse_others",
-    "scoped",
+    "require_context",
     "slot_contents",
     "slot_kinds",
     "tables_key",

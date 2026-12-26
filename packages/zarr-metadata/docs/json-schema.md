@@ -8,15 +8,16 @@ readers check it, as JSON Schema (draft 2020-12). Use it in two ways:
 
 The module has three functions:
 
-- `node_metadata_json_schema_v3(*, context=None)` writes the schema of a
+- `node_metadata_json_schema_v3(*, context=...)` writes the schema of a
   whole v3 `zarr.json`, array or group.
-- `declaration_json_schema_v3(kind, *, context=None)` writes the schema of
+- `declaration_json_schema_v3(kind, *, context=...)` writes the schema of
   one declaration read as `kind`.
 - `json_schema(typed_dict)` writes the schema of a `TypedDict` that
   describes JSON, such as `ZarrV3ArrayMetadataJSON` or a codec's
   configuration, as `check` from `zarr_metadata.typed_json` reads it.
 
-The schema describes each extension point as its context reads it:
+The default context is `CORE_AND_EXTENSIONS_CONTEXT`. The schema describes
+each extension point as its context reads it:
 
 - A claimed configuration follows its definition's TypedDict, including
   bounds.

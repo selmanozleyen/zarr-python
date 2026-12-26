@@ -152,11 +152,42 @@ async def concurrent_map[T: tuple[Any, ...], V](
     return await asyncio.gather(*concurrent_iter(items, func, limit))
 
 
-# A failed inner batch must notify the outer workers immediately, even when
-# cancelling another GET in the batch requires asynchronous cleanup.
-_read_cleanup: ContextVar[list[asyncio.Task[None]] | None] = ContextVar(
-    "_read_cleanup", default=None
+def _read_limit() -> int | None:
+    limit: int | None = zarr_config.get("async.concurrency")
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit}")
+    return limit
+
+
+_read_owner: ContextVar[tuple[asyncio.Task[Any], int] | None] = ContextVar(
+    "_read_owner", default=None
 )
+
+
+async def _read_checkpoint() -> None:
+    """Let a pending cancellation run before starting more inline work."""
+    await asyncio.sleep(0)
+    owner = _read_owner.get()
+    if owner is not None and owner[0].cancelling() > owner[1]:
+        raise asyncio.CancelledError
+
+
+async def _finish_reads(tasks: Sequence[asyncio.Future[None]]) -> None:
+    """Let cancelled workers or active output copies finish despite further cancellation."""
+    cleanup = asyncio.gather(*tasks, return_exceptions=True)
+    cancelled = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled
+
+
+# While a failed batch drains, its peers must not take more work. The
+# calling codec can still handle the error and retry after cleanup.
+_read_pauses: ContextVar[set[asyncio.Event] | None] = ContextVar("_read_pauses", default=None)
 
 
 async def _map_reads[T, R](
@@ -167,54 +198,74 @@ async def _map_reads[T, R](
     grouped: bool = False,
 ) -> tuple[R, ...]:
     """Bound active reads and keep results in input order."""
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit}")
+    if not items:
+        return ()
     pending = enumerate(items)
     completed: list[R | None] = [None] * len(items)
     tasks: list[asyncio.Task[None]] = []
-    stopping = False
+    failure: BaseException | None = None
+
+    pauses = set[asyncio.Event]() if grouped else _read_pauses.get()
+    pause: asyncio.Event | None = None
+
+    def stop(exc: BaseException) -> None:
+        nonlocal failure, pause
+        if failure is None:
+            failure = exc
+            # The outer group cancels its own peers immediately. Only an
+            # inner group needs to pause other groups while its codec recovers.
+            if pauses is not None and not grouped:
+                pause = asyncio.Event()
+                pauses.add(pause)
+            current = asyncio.current_task()
+            for task in tasks:
+                if task is not current and not task.cancelling():
+                    task.cancel()
 
     async def worker() -> None:
-        nonlocal stopping
+        current = asyncio.current_task()
         try:
             for i, item in pending:
-                if stopping:
-                    break
+                if failure is not None:
+                    return
+                while pauses:
+                    await next(iter(pauses)).wait()
                 completed[i] = await read(item)
-        except BaseException:
-            # Stop peers before a waiting fetch can start another decode.
-            if not stopping:
-                stopping = True
-                current = asyncio.current_task()
-                for task in tasks:
-                    if task is not current and not task.cancelling():
-                        task.cancel()
-            raise
+                # A getter can cancel itself and return without suspending.
+                # A handled TaskGroup error can also leave a nonzero count.
+                if current is not None and current.cancelling():
+                    await asyncio.sleep(0)
+        except BaseException as exc:  # noqa: BLE001 - re-raised after all peers finish
+            stop(exc)
 
-    count = min(limit or len(items), len(items))
-    cleanup: list[asyncio.Task[None]] = []
-    token = _read_cleanup.set(cleanup) if grouped else None
+    token = _read_pauses.set(pauses if grouped else None) if pauses is not None else None
+    # A caller may have already handled an earlier cancellation.
+    owner = asyncio.current_task()
+    owner_token = _read_owner.set((owner, owner.cancelling()) if owner is not None else None)
     try:
-        for _ in range(count):
+        for _ in range(min(limit or len(items), len(items))):
             task = asyncio.create_task(worker())
             tasks.append(task)
-            if task.done():  # An eager task factory already exhausted the input or failed.
+            if task.done():  # An eager task factory exhausted the input or failed.
                 break
-    finally:
-        if token is not None:
-            _read_cleanup.reset(token)
-    try:
-        await asyncio.gather(*tasks)
-    except BaseException:
-        # Repeated cancellation could interrupt a store's cleanup. The outer
-        # call drains failed groups once it has stopped all their peers.
-        if (parent := _read_cleanup.get()) is not None:
-            parent.extend(tasks)
-        else:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        # Only stop() cancels the workers. Repeated caller cancellation must
+        # not interrupt a getter that is already cleaning up.
+        await asyncio.wait(tasks)
+    except BaseException as exc:
+        stop(exc)
+        await _finish_reads(tasks)
         raise
     finally:
-        if cleanup:
-            await asyncio.gather(*cleanup, return_exceptions=True)
-    # On success every slot has been filled, including valid None results.
+        _read_owner.reset(owner_token)
+        if token is not None:
+            _read_pauses.reset(token)
+        if pause is not None and pauses is not None:
+            pauses.remove(pause)
+            pause.set()
+    if failure is not None:
+        raise failure
     return cast("tuple[R, ...]", tuple(completed))
 
 

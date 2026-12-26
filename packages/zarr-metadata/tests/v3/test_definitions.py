@@ -1158,7 +1158,7 @@ class _HugeFormat(_ClaimsWithNoFormat):
     ],
 )
 def test_error_resolve_refuses_what_is_not_a_scope(context: object) -> None:
-    """`resolve` reads a declaration in a scope, which it takes with no default. `None`, which a model reader would take, or any other value that is not a scope raises `TypeError` naming it, rather than failing part way."""
+    """`resolve` reads a declaration in a scope, which it takes with no default. `None`, or any other value that is not a scope raises `TypeError` naming it, rather than failing part way."""
     with pytest.raises(TypeError, match="a declaration is read in a scope"):
         resolve({"name": "bytes"}, CodecDefinition, context)  # pyright: ignore[reportArgumentType]
 
