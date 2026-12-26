@@ -63,13 +63,8 @@ async def _read_array(views: list[LazyArray | AsyncLazyArray]) -> list[npt.NDArr
     views[0]._check_shape()
     source = views[0]._source
     prototype = default_buffer_prototype()
-    plans = [v._indexer() for v in views]
-    buffers = [
-        prototype.nd_buffer.empty(shape=indexer.shape, dtype=source.dtype, order=source.order)
-        for indexer, _, _ in plans
-    ]
+    plans = [v._prepare(prototype) for v in views]
     await source._get_selections(
-        [(plan[0], buf) for plan, buf in zip(plans, buffers, strict=True)],
-        prototype=prototype,
+        [(indexer, out) for indexer, _, _, out in plans], prototype=prototype
     )
-    return [v._result(*plan, buf) for v, plan, buf in zip(views, plans, buffers, strict=True)]
+    return [v._result(*plan) for v, plan in zip(views, plans, strict=True)]
