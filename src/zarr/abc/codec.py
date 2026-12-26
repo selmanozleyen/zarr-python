@@ -9,7 +9,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from zarr.abc.metadata import Metadata
 from zarr.core.buffer import Buffer, NDBuffer
-from zarr.core.common import NamedConfig, concurrent_map
+from zarr.core.common import NamedConfig, _map_reads, concurrent_map
 from zarr.core.config import config
 
 if TYPE_CHECKING:
@@ -302,9 +302,9 @@ class ArrayBytesCodecPartialDecodeMixin:
             # Keep a cancellation point even when the store completes inline.
             await asyncio.sleep(0)
             return [await self._decode_partial_single(*batch[0])]
-        return await concurrent_map(
+        return await _map_reads(
             batch,
-            self._decode_partial_single,
+            lambda item: self._decode_partial_single(*item),
             config.get("async.concurrency"),
         )
 

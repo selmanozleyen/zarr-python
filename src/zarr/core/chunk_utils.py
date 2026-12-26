@@ -148,16 +148,16 @@ def scatter_chunk(
                 waiter = out_selection.waiter
             if waiter is not None:
                 waiter.get_loop().call_soon_threadsafe(waiter.set_result, None)
-        return GetResult(status="missing" if selected is None else "present")
+        return {"status": "missing" if selected is None else "present"}
     if out is None:
         raise TypeError("A single placement requires an output buffer")
     if selected is None:
         out[out_selection] = fill_value_or_default(chunk_spec)
-        return GetResult(status="missing")
+        return {"status": "missing"}
     if drop_axes:
         selected = selected.squeeze(axis=drop_axes)
     out[out_selection] = selected
-    return GetResult(status="present")
+    return {"status": "present"}
 
 
 def _merge_chunk_array(
