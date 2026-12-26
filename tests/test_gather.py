@@ -65,12 +65,15 @@ def test_zarr_v2_fortran_order() -> None:
         {}, shape=DATA.shape, chunks=(4, 4), dtype="int32", zarr_format=2, order="F"
     )
     arr[:] = DATA
-    assert_array_equal(gather([arr.lazy[1:15:3, ::-2]])[0], DATA[1:15:3, ::-2])
+    left, right = gather([arr.lazy[1:15:3, ::-2], arr.lazy[4:9, :5]])
+    assert_array_equal(left, DATA[1:15:3, ::-2])
+    assert_array_equal(right, DATA[4:9, :5])
 
 
 def test_empty_and_scalar_views() -> None:
     arr = make_array()
-    empty, scalar = gather([arr.lazy[3:3], arr.lazy[4, 5]])
+    empty, scalar, row = gather([arr.lazy[3:3], arr.lazy[4, 5], arr.lazy[4]])
+    assert_array_equal(row, DATA[4])
     assert empty.shape == (0, 13)
     assert scalar.shape == ()
     assert scalar == DATA[4, 5]
@@ -112,7 +115,8 @@ async def test_async_indexed_view() -> None:
     view = a.lazy.oindex[runs, :][:, ::-2]
     expected = DATA[np.r_[8:10, 1:4, 8:10], ::-2]
     assert_array_equal(await view.result(), expected)
-    (actual,) = await gather_async([view])
+    actual, other = await gather_async([view, a.lazy[1:3]])
+    assert_array_equal(other, DATA[1:3])
     assert_array_equal(actual, expected)
 
 
@@ -132,9 +136,19 @@ def test_gather_csr_rows() -> None:
     rows = np.array([3, 0, 17, 1, 2, 1, 31, 39, 12])
     lo, hi = indptr[rows], indptr[rows + 1]
     runs = np.concatenate([np.arange(i, j) for i, j in zip(lo, hi, strict=True)])
-    batch, batch_indices, dense = gather(
-        [data.lazy.oindex[runs], indices.lazy.oindex[runs], x.lazy.oindex[rows, :]]
+    batch, batch_indices, dense, extra, extra_indices, extra_dense = gather(
+        [
+            data.lazy.oindex[runs],
+            indices.lazy.oindex[runs],
+            x.lazy.oindex[rows, :],
+            data.lazy[:5],
+            indices.lazy[:5],
+            x.lazy[:2],
+        ]
     )
+    assert_array_equal(extra, values[:5])
+    assert_array_equal(extra_indices, columns[:5])
+    assert_array_equal(extra_dense, np.arange(12).reshape(2, 6))
     assert_array_equal(batch, values[runs])
     assert_array_equal(batch_indices, columns[runs])
     assert_array_equal(dense, np.arange(240).reshape(40, 6)[rows])
@@ -144,7 +158,8 @@ def test_runs_on_both_axes() -> None:
     a = make_array(shards=(8, 8), compressors=None)
     runs = np.array([8, 9, 10, 0, 1, 2, 7, 8, 9])
     indices = np.r_[8:11, 0:3, 7:10]
-    (actual,) = gather([a.lazy.oindex[runs, runs]])
+    actual, other = gather([a.lazy.oindex[runs, runs], a.lazy[:2, :3]])
+    assert_array_equal(other, DATA[:2, :3])
     assert_array_equal(actual, DATA[np.ix_(indices, indices)])
 
 
