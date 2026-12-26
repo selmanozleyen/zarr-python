@@ -149,6 +149,37 @@ def test_read_many_protocol_requires_an_implementation() -> None:
     assert isabstract(Incomplete)
 
 
+async def test_read_many_snapshots_legacy_statuses() -> None:
+    from zarr.abc.codec import GetResult
+
+    class Legacy:
+        status = GetResult(status="missing")
+
+        async def read(self, *args: Any, **kwargs: Any) -> tuple[GetResult]:
+            args[1].as_numpy_array().fill(0)
+            self.status["status"] = "present" if args[0][0][0].path.endswith("/1") else "missing"
+            return (self.status,)
+
+    a = zarr.create_array({}, shape=(4,), chunks=(2,), dtype="i4")
+    result = await read_many(Legacy(), _requests(a, [slice(0, 2), slice(2, 4)]))
+    assert result == (({"status": "missing"},), ({"status": "present"},))
+
+
+def test_registration_does_not_keep_local_classes_alive() -> None:
+    import gc
+    import weakref
+
+    class Local:
+        async def read_many(self, requests: Sequence[ReadRequest]) -> None:
+            pass
+
+    ref = weakref.ref(Local)
+    register_read_many(Local)
+    del Local
+    gc.collect()
+    assert ref() is None
+
+
 async def test_read_many_requires_exact_registration() -> None:
     a = zarr.create_array({}, data=np.arange(4), chunks=(2,))
     pipeline = a.async_array.codec_pipeline

@@ -610,7 +610,8 @@ async def read_many(
     for batch, out, drop_axes in requests:
         statuses = await pipeline.read(batch, out, drop_axes=drop_axes)
         if statuses is not None:
-            results.append(statuses)
+            # A legacy pipeline may reuse its metadata on the next read.
+            results.append(tuple(status.copy() for status in statuses))
     return tuple(results) if len(results) == len(requests) else None
 
 
