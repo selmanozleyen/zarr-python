@@ -93,12 +93,15 @@ On many-core nodes a pool sized to `cpu_count` can oversubscribe workloads that 
 
 ## Implementing batched reads
 
-`CodecPipeline.read_many(requests)` reads several selections of one array into
-independent output buffers. Both the method and `ReadRequest` are experimental.
-Each request holds the same chunk batch,
-output buffer and dropped axes as a call to `read`. The default implementation
-calls `read` in sequence. Pipelines may override it to share work, returning
-one tuple of chunk statuses per request in the original order.
+`zarr.core.codec_pipeline.read_many(pipeline, requests)` reads several selections
+of one array into independent output buffers. Each `ReadRequest` holds the same
+chunk batch, output buffer and dropped axes as a call to `read`.
+
+Pipelines can implement `read_many(requests)` to share work across selections.
+This experimental capability is described by `zarr.abc.codec.SupportsReadMany`.
+No inheritance is required. Return one tuple of chunk statuses per request in
+the original order. If the method is absent, Zarr calls `read` once per request
+in sequence.
 
 Output regions must be disjoint. The built-in pipelines place data as reads
 finish. If a read fails or is cancelled, some output regions may already be
