@@ -799,10 +799,6 @@ class _BuiltinPipeline(CodecPipeline):
         # A subclass may customize read, read_batch or read_sync.
         if type(self) is not BatchedCodecPipeline and type(self) is not FusedCodecPipeline:
             return await super().read_many(requests)
-        # Snapshot one-shot inputs before planning. Native requests already use lists.
-        requests = tuple(requests)
-        if any(not isinstance(r.batch_info, (list, tuple)) for r in requests):
-            requests = [ReadRequest(tuple(r.batch_info), r.out, r.drop_axes) for r in requests]
         codec = self.array_bytes_codec
         partial = (
             codec
