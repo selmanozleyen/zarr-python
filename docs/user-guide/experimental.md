@@ -91,6 +91,42 @@ zarr.config.set({"codec_pipeline.max_workers": None})
 On many-core nodes a pool sized to `cpu_count` can oversubscribe workloads that already parallelize at a higher level (e.g. Dask).
 `codec_pipeline.max_workers` only affects `FusedCodecPipeline`; the default `BatchedCodecPipeline` ignores it.
 
+## Implementing batched reads
+
+`CodecPipeline.read_many(requests)` reads several selections of one array into
+independent output buffers. Both the method and `ReadRequest` are experimental.
+Each request holds the same chunk batch,
+output buffer and dropped axes as a call to `read`. The default implementation
+calls `read` in sequence. Pipelines may override it to share work, returning
+one tuple of chunk statuses per request in the original order.
+
+Output regions must be disjoint. The built-in pipelines place data as reads
+finish. If a read fails or is cancelled, some output regions may already be
+filled. Batched and Fused finish active copies and prevent later writes before
+returning. Subclasses and custom pipelines using the sequential fallback inherit
+the cancellation behavior of their own `read`. If it leaves background writes
+running, wait for them to finish before reusing the buffers.
+
+With finite concurrency, `read_many` limits active reads and the number of
+batches waiting for placement in the built-in pipelines. Batched uses
+`async.concurrency` and `codec_pipeline.batch_size`. Fused uses
+`codec_pipeline.max_workers` for synchronous reads. On async stores it uses
+`async.concurrency` for chunk fetches and allows one extra full chunk per
+synchronous decode worker.
+Each worker takes its next read after placing its result. Ordinary Fused
+reads and read-modify-write operations keep their existing scheduling.
+
+The request plan, output buffers and returned statuses still grow with the
+selection. A codec can issue multiple storage requests per chunk. These
+settings impose no global byte limit.
+
+The built-in pipelines can decode a whole chunk once and place different parts
+of it in several outputs. For partial decoding, they can combine identical
+slices and overlapping or adjacent ranges of complete rows. Disjoint ranges
+can require separate reads of the same shard. Partial reads with array-valued
+indices can also repeat work, even for identical views. A custom pipeline that
+implements only `read` keeps its existing behavior.
+
 ## `CacheStore`
 
 Zarr Python 3.1.4 adds [`zarr.experimental.cache_store.CacheStore`][], which provides a dual-store caching implementation
