@@ -505,7 +505,9 @@ class CodecPipeline:
         Each request has the arguments of `read`. Output regions must be disjoint.
         Return one tuple per request, with one result per input chunk in order,
         including repeated chunks. Implementations may share work across requests.
-        The default preserves the pipeline's existing scheduling and read behavior.
+        The default calls `read` sequentially and inherits its cancellation behavior.
+        With the built-in Batched and Fused pipelines, no further writes to the
+        destinations occur after this method exits, even on cancellation.
         """
         results = []
         for batch, out, drop_axes in requests:
