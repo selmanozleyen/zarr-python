@@ -119,9 +119,15 @@ settings impose no global byte limit.
 
 The built-in pipelines can decode a whole chunk once and place different parts
 of it in several outputs. For partial decoding, they can combine identical
-slices and overlapping or adjacent ranges of complete rows. Disjoint ranges
-can require separate reads of the same shard. Partial reads with array-valued
-indices can also repeat work, even for identical views. A custom pipeline that
+slices and overlapping or adjacent ranges of complete rows. A complete row
+covers the full stored width, including any padding at the array edge.
+
+With a single level of sharding, ranges separated by a gap within one inner
+chunk row can share a read and decode. The built-in pipelines pack the selected
+rows into a temporary buffer, leaving gaps out and storing overlaps once.
+Partial bytes reads that require byte swapping keep disjoint runs separate
+to avoid copying unselected rows. Separate reads can repeat shard index reads.
+Array-valued selections can also repeat work, even for identical views. A custom pipeline that
 implements only `read` keeps its existing behavior.
 
 ## `CacheStore`
