@@ -6,7 +6,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import batched, chain, pairwise
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 from warnings import warn
 
 from zarr.abc.codec import (
@@ -18,6 +18,7 @@ from zarr.abc.codec import (
     Codec,
     CodecPipeline,
     GetResult,
+    ReadRequest,
 )
 from zarr.core.chunk_utils import (
     ChunkTransform,
@@ -32,7 +33,7 @@ from zarr.core.chunk_utils import (
 from zarr.core.common import concurrent_iter, concurrent_map
 from zarr.core.config import config
 from zarr.errors import ZarrUserWarning
-from zarr.registry import register_pipeline
+from zarr.registry import _supports_read_many, register_pipeline
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
@@ -584,6 +585,33 @@ class AsyncChunkTransform:
             bb_data = bb_result
 
         return bb_data
+
+
+class _SupportsRead(Protocol):
+    async def read(
+        self,
+        batch_info: Sequence[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]],
+        out: NDBuffer,
+        /,
+        *,
+        drop_axes: tuple[int, ...],
+    ) -> tuple[GetResult, ...] | None: ...
+
+
+async def read_many(
+    pipeline: _SupportsRead, requests: Sequence[ReadRequest]
+) -> tuple[tuple[GetResult, ...], ...] | None:
+    """Fill all outputs and return ordered statuses if the pipeline reports them."""
+    if _supports_read_many(pipeline):
+        return await pipeline.read_many(requests)
+
+    # Legacy pipelines can fill the buffer without reporting chunk statuses.
+    results = []
+    for batch, out, drop_axes in requests:
+        statuses = await pipeline.read(batch, out, drop_axes=drop_axes)
+        if statuses is not None:
+            results.append(statuses)
+    return tuple(results) if len(results) == len(requests) else None
 
 
 @dataclass(frozen=True)
