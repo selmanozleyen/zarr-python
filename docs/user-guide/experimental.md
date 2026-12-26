@@ -102,7 +102,10 @@ one tuple of chunk statuses per request in the original order.
 
 Output regions must be disjoint. The built-in pipelines place data as reads
 finish. If a read fails or is cancelled, some output regions may already be
-filled. Workers cannot write to those outputs after the call returns.
+filled. Batched and Fused finish active copies and prevent later writes before
+returning. Subclasses and custom pipelines using the sequential fallback inherit
+the cancellation behavior of their own `read`. If it leaves background writes
+running, wait for them to finish before reusing the buffers.
 
 With finite concurrency, `read_many` limits active reads and the number of
 batches waiting for placement in the built-in pipelines. Batched uses
