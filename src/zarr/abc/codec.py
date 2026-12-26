@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 from abc import abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypeGuard, runtime_checkable
 
 from typing_extensions import ReadOnly, TypedDict
 
@@ -12,7 +13,7 @@ from zarr.core.common import NamedConfig, concurrent_map
 from zarr.core.config import config
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
     from typing import Self
 
     from zarr.abc.store import ByteGetter, ByteSetter, Store
@@ -33,6 +34,7 @@ __all__ = [
     "CodecOutput",
     "CodecPipeline",
     "GetResult",
+    "ReadRequest",
     "SupportsSyncCodec",
 ]
 
@@ -41,6 +43,14 @@ class GetResult(TypedDict):
     """Metadata about a store get operation."""
 
     status: Literal["present", "missing"]
+
+
+class ReadRequest(NamedTuple):
+    """Experimental input for a single selection in a pipeline read_many call."""
+
+    batch_info: Sequence[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]]
+    out: NDBuffer
+    drop_axes: tuple[int, ...] = ()
 
 
 type CodecInput = NDBuffer | Buffer
@@ -268,8 +278,13 @@ class ArrayBytesCodecPartialDecodeMixin:
         -------
         Iterable[NDBuffer | None]
         """
+        batch = list(batch_info)
+        if len(batch) == 1:
+            # Keep a cancellation point even when the store completes inline.
+            await asyncio.sleep(0)
+            return [await self._decode_partial_single(*batch[0])]
         return await concurrent_map(
-            list(batch_info),
+            batch,
             self._decode_partial_single,
             config.get("async.concurrency"),
         )
@@ -483,6 +498,19 @@ class CodecPipeline:
             One result per chunk in ``batch_info``.
         """
         ...
+
+    async def read_many(self, requests: Sequence[ReadRequest]) -> tuple[tuple[GetResult, ...], ...]:
+        """Experimental method to read several selections of one array into independent destinations.
+
+        Each request has the arguments of `read`. Output regions must be disjoint.
+        Return one tuple per request, with one result per input chunk in order,
+        including repeated chunks. Implementations may share work across requests.
+        The default preserves the pipeline's existing scheduling and read behavior.
+        """
+        results = []
+        for batch, out, drop_axes in requests:
+            results.append(await self.read(batch, out, drop_axes=drop_axes))
+        return tuple(results)
 
     @abstractmethod
     async def write(
