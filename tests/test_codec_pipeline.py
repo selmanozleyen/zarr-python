@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -12,18 +13,22 @@ import hypothesis.strategies as st
 from hypothesis import given
 
 import zarr
+from zarr.abc.codec import ReadRequest
 from zarr.codecs import BytesCodec, CastValue, GzipCodec, TransposeCodec
 from zarr.core.array import _get_chunk_spec
 from zarr.core.buffer.core import default_buffer_prototype
-from zarr.core.codec_pipeline import codecs_from_list
+from zarr.core.codec_pipeline import codecs_from_list, read_many
 from zarr.core.config import config as zarr_config
-from zarr.core.indexing import BasicIndexer
+from zarr.core.indexing import BasicIndexer, OrthogonalIndexer
+from zarr.registry import register_read_many
 from zarr.storage import MemoryStore
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterator
+    from collections.abc import Callable, Generator, Iterator, Sequence
+    from typing import Never
 
     from zarr.abc.codec import Codec
+    from zarr.core.indexing import Selector
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +36,25 @@ def _enable_rectilinear_chunks() -> Generator[None]:
     """Enable rectilinear chunks for all tests in this module."""
     with zarr_config.set({"array.rectilinear_chunks": True}):
         yield
+
+
+async def test_single_partial_decode_yields_before_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A single inline read must still allow pending cancellation to run."""
+    a = zarr.create_array({}, data=np.arange(4), chunks=(4,), compressors=None)
+    arr = a.async_array
+    codec = BytesCodec()
+    prototype = default_buffer_prototype()
+    spec = _get_chunk_spec(arr.metadata, arr._chunk_grid, (0,), arr.config, prototype)
+    getter = arr.store_path / arr.metadata.encode_chunk_key((0,))
+
+    async def unexpected_get(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("read started after cancellation")
+
+    monkeypatch.setattr(a.store, "get", unexpected_get)
+    task = asyncio.create_task(codec.decode_partial([(getter, (slice(1, 3),), spec)]))
+    asyncio.get_running_loop().call_soon(task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 pipeline_paths = [
@@ -167,6 +191,142 @@ async def test_read_returns_get_results(
     assert len(results) == len(expected_statuses)
     for result, expected_status in zip(results, expected_statuses, strict=True):
         assert result["status"] == expected_status
+
+
+def _requests(a: Any, keys: Sequence[Selector]) -> list[ReadRequest]:
+    arr = a.async_array
+    prototype = default_buffer_prototype()
+
+    def request(key: Selector) -> ReadRequest:
+        indexer = OrthogonalIndexer(key, arr.shape, arr._chunk_grid)
+        out = prototype.nd_buffer.empty(shape=indexer.shape, dtype=arr.dtype, order=arr.order)
+        return ReadRequest(
+            [
+                (
+                    arr.store_path / arr.metadata.encode_chunk_key(coords),
+                    _get_chunk_spec(arr.metadata, arr._chunk_grid, coords, arr.config, prototype),
+                    src,
+                    dst,
+                    complete,
+                )
+                for coords, src, dst, complete in indexer
+            ],
+            out,
+        )
+
+    return [request(key) for key in keys]
+
+
+def test_read_many_protocol_requires_an_implementation() -> None:
+    from inspect import isabstract
+
+    from zarr.abc.codec import SupportsReadMany
+
+    class Incomplete(SupportsReadMany):
+        pass
+
+    assert isabstract(Incomplete)
+
+
+async def test_read_many_snapshots_legacy_statuses() -> None:
+    from zarr.abc.codec import GetResult
+
+    class Legacy:
+        status = GetResult(status="missing")
+
+        async def read(self, *args: Any, **kwargs: Any) -> tuple[GetResult]:
+            args[1].as_numpy_array().fill(0)
+            self.status["status"] = "present" if args[0][0][0].path.endswith("/1") else "missing"
+            return (self.status,)
+
+    a = zarr.create_array({}, shape=(4,), chunks=(2,), dtype="i4")
+    result = await read_many(Legacy(), _requests(a, [slice(0, 2), slice(2, 4)]))
+    assert result == (({"status": "missing"},), ({"status": "present"},))
+
+
+def test_registration_does_not_keep_local_classes_alive() -> None:
+    import gc
+    import weakref
+
+    class Local:
+        async def read_many(self, requests: Sequence[ReadRequest]) -> None:
+            pass
+
+    ref = weakref.ref(Local)
+    register_read_many(Local)
+    del Local
+    gc.collect()
+    assert ref() is None
+
+
+async def test_read_many_requires_exact_registration() -> None:
+    a = zarr.create_array({}, data=np.arange(4), chunks=(2,))
+    pipeline = a.async_array.codec_pipeline
+    calls: list[str] = []
+
+    class External:
+        async def read(self, *args: Any, **kwargs: Any) -> None:
+            calls.append("one")
+            await pipeline.read(*args, **kwargs)
+
+        async def read_many(self, requests: Sequence[ReadRequest]) -> None:
+            calls.append("many")
+            for batch, out, axes in requests:
+                await pipeline.read(batch, out, drop_axes=axes)
+
+    class Subclass(External):
+        pass
+
+    async def check(p: External, expected: list[str]) -> None:
+        calls.clear()
+        requests = _requests(a, [slice(1, 3), slice(3, 4)])
+        assert await read_many(p, requests) is None
+        assert calls == expected
+        for req, values in zip(requests, [[1, 2], [3]], strict=True):
+            np.testing.assert_array_equal(req.out.as_numpy_array(), values)
+
+    await check(External(), ["one", "one"])
+    register_read_many(External)
+    await check(External(), ["many"])
+    with pytest.raises(TypeError, match="define its own read_many"):
+        register_read_many(Subclass)
+    await check(Subclass(), ["one", "one"])
+
+
+async def test_optional_read_many_propagates_errors() -> None:
+    class ExternalPipeline:
+        async def read(self, *args: Any, **kwargs: Any) -> Never:
+            pytest.fail("must not retry a failed batch")
+
+        async def read_many(self, requests: Sequence[ReadRequest]) -> Never:
+            raise AttributeError("failed inside the pipeline")
+
+    a = zarr.create_array({}, data=np.arange(4), chunks=(2,))
+    register_read_many(ExternalPipeline)
+    with pytest.raises(AttributeError, match="failed inside the pipeline"):
+        await read_many(ExternalPipeline(), _requests(a, [slice(0, 1), slice(1, 2)]))
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_read_many_outputs_and_statuses(pipeline_class: str, read_only: bool) -> None:
+    from types import SimpleNamespace
+
+    a = zarr.create_array({}, shape=(6,), chunks=(2,), dtype="i4", fill_value=-1)
+    a[:2] = [3, 5]
+    requests = _requests(a, [slice(1, 5), slice(0, 2), slice(3, 3)])
+    # A third-party pipeline need not inherit from CodecPipeline.
+    builtin = a.async_array.codec_pipeline
+    pipeline = SimpleNamespace(read=builtin.read) if read_only else builtin
+    results = await read_many(pipeline, requests)
+    assert results is not None
+    assert [[r["status"] for r in group] for group in results] == [
+        ["present", "missing", "missing"],
+        ["present"],
+        [],
+    ]
+    for req, expected in zip(requests, [[5, -1, -1, -1], [3, 5], []], strict=True):
+        np.testing.assert_array_equal(req.out.as_numpy_array(), expected)
+    assert await read_many(pipeline, []) == ()
 
 
 # ---------------------------------------------------------------------------

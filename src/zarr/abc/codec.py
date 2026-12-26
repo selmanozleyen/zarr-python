@@ -2,17 +2,17 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypeGuard, runtime_checkable
 
 from typing_extensions import ReadOnly, TypedDict
 
 from zarr.abc.metadata import Metadata
 from zarr.core.buffer import Buffer, NDBuffer
-from zarr.core.common import NamedConfig, concurrent_map
+from zarr.core.common import NamedConfig, _map_reads, _read_checkpoint, _read_limit, concurrent_map
 from zarr.core.config import config
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
     from typing import Self
 
     from zarr.abc.store import ByteGetter, ByteSetter, Store
@@ -33,6 +33,8 @@ __all__ = [
     "CodecOutput",
     "CodecPipeline",
     "GetResult",
+    "ReadRequest",
+    "SupportsReadMany",
     "SupportsSyncCodec",
 ]
 
@@ -41,6 +43,29 @@ class GetResult(TypedDict):
     """Metadata about a store get operation."""
 
     status: Literal["present", "missing"]
+
+
+class ReadRequest(NamedTuple):
+    """Experimental input for a single selection in a pipeline read_many call."""
+
+    batch_info: Sequence[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]]
+    out: NDBuffer
+    drop_axes: tuple[int, ...] = ()
+
+
+class SupportsReadMany(Protocol):
+    """Optional experimental capability for reading several selections of one array."""
+
+    @abstractmethod
+    async def read_many(
+        self, requests: Sequence[ReadRequest]
+    ) -> tuple[tuple[GetResult, ...], ...] | None:
+        """Fill every disjoint output buffer, optionally sharing work across requests.
+
+        Return one tuple per request, with one result per input chunk in order,
+        including repeated chunks. Return None if chunk statuses are unavailable.
+        """
+        ...
 
 
 type CodecInput = NDBuffer | Buffer
@@ -271,10 +296,16 @@ class ArrayBytesCodecPartialDecodeMixin:
         -------
         Iterable[NDBuffer | None]
         """
-        return await concurrent_map(
-            list(batch_info),
-            self._decode_partial_single,
-            config.get("async.concurrency"),
+        batch = list(batch_info)
+        limit = _read_limit()
+        if len(batch) == 1:
+            # Keep a cancellation point even when the store completes inline.
+            await _read_checkpoint()
+            return [await self._decode_partial_single(*batch[0])]
+        return await _map_reads(
+            batch,
+            lambda item: self._decode_partial_single(*item),
+            limit,
         )
 
 
