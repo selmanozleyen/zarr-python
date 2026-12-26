@@ -185,8 +185,17 @@ async def _finish_reads(tasks: Sequence[asyncio.Future[None]]) -> None:
         raise cancelled
 
 
+# While a failed batch drains, its peers must not take more work. The
+# calling codec can still handle the error and retry after cleanup.
+_read_pauses: ContextVar[set[asyncio.Event] | None] = ContextVar("_read_pauses", default=None)
+
+
 async def _map_reads[T, R](
-    items: Sequence[T], read: Callable[[T], Awaitable[R]], limit: int | None
+    items: Sequence[T],
+    read: Callable[[T], Awaitable[R]],
+    limit: int | None,
+    *,
+    grouped: bool = False,
 ) -> tuple[R, ...]:
     """Bound active reads and keep results in input order."""
     if limit is not None and limit < 1:
@@ -198,10 +207,18 @@ async def _map_reads[T, R](
     tasks: list[asyncio.Task[None]] = []
     failure: BaseException | None = None
 
+    pauses = set[asyncio.Event]() if grouped else _read_pauses.get()
+    pause: asyncio.Event | None = None
+
     def stop(exc: BaseException) -> None:
-        nonlocal failure
+        nonlocal failure, pause
         if failure is None:
             failure = exc
+            # The outer group cancels its own peers immediately. Only an
+            # inner group needs to pause other groups while its codec recovers.
+            if pauses is not None and not grouped:
+                pause = asyncio.Event()
+                pauses.add(pause)
             current = asyncio.current_task()
             for task in tasks:
                 if task is not current and not task.cancelling():
@@ -213,6 +230,8 @@ async def _map_reads[T, R](
             for i, item in pending:
                 if failure is not None:
                     return
+                while pauses:
+                    await next(iter(pauses)).wait()
                 completed[i] = await read(item)
                 # A getter can cancel itself and return without suspending.
                 # A handled TaskGroup error can also leave a nonzero count.
@@ -221,6 +240,7 @@ async def _map_reads[T, R](
         except BaseException as exc:  # noqa: BLE001 - re-raised after all peers finish
             stop(exc)
 
+    token = _read_pauses.set(pauses if grouped else None) if pauses is not None else None
     # A caller may have already handled an earlier cancellation.
     owner = asyncio.current_task()
     owner_token = _read_owner.set((owner, owner.cancelling()) if owner is not None else None)
@@ -239,6 +259,11 @@ async def _map_reads[T, R](
         raise
     finally:
         _read_owner.reset(owner_token)
+        if token is not None:
+            _read_pauses.reset(token)
+        if pause is not None and pauses is not None:
+            pauses.remove(pause)
+            pause.set()
     if failure is not None:
         raise failure
     return cast("tuple[R, ...]", tuple(completed))

@@ -110,10 +110,38 @@ per request in the original order, or `None` if statuses are unavailable.
 The sequential fallback returns `None` if any call omits statuses.
 Checking for missing chunks with `read_missing_chunks=False` requires statuses.
 
-Output regions must be disjoint. A failure can leave completed writes visible.
-The sequential fallback inherits the cancellation behavior of the pipeline's
-`read` method. If it leaves background writes running, wait for them to finish
-before reusing the buffers.
+Output regions must be disjoint. The built-in pipelines place data as reads
+finish. If a read fails or is cancelled, some output regions may already be
+filled. Batched and Fused finish active copies and prevent later writes before
+returning. Subclasses and custom pipelines using the sequential fallback inherit
+the cancellation behavior of their own `read`. If it leaves background writes
+running, wait for them to finish before reusing the buffers.
+
+The built-in implementations always return statuses. Subclasses overriding
+their methods should preserve this guarantee. A worker can process multiple
+chunks, so custom codecs should reset any context variables they set.
+
+With finite concurrency, `read_many` limits active reads and the number of
+batches waiting for placement in the built-in pipelines. Batched runs up to
+`async.concurrency` groups of at most `codec_pipeline.batch_size` chunks.
+The same concurrency setting applies inside each group, so two groups of
+two chunks can issue four concurrent GETs with concurrency set to two. Fused uses
+`codec_pipeline.max_workers` for synchronous reads. On async stores it uses
+`async.concurrency` for chunk fetches and allows one extra full chunk per
+synchronous decode worker.
+Each worker takes its next read after placing its result. Ordinary Fused
+reads and read-modify-write operations keep their existing scheduling.
+
+The request plan, output buffers and returned statuses still grow with the
+selection. A codec can issue multiple storage requests per chunk. These
+settings impose no global byte limit.
+
+The built-in pipelines can decode a whole chunk once and place different parts
+of it in several outputs. For partial decoding, they can combine identical
+slices and overlapping or adjacent ranges of complete rows. Disjoint ranges
+can require separate reads of the same shard. Partial reads with array-valued
+indices can also repeat work, even for identical views. A custom pipeline that
+implements only `read` keeps its existing behavior.
 
 ## `CacheStore`
 
