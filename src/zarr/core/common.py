@@ -4,6 +4,7 @@ import asyncio
 import math
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -145,46 +146,95 @@ async def concurrent_map[T: tuple[Any, ...], V](
     return await asyncio.gather(*concurrent_iter(items, func, limit))
 
 
+def _read_limit() -> int | None:
+    limit: int | None = zarr_config.get("async.concurrency")
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit}")
+    return limit
+
+
+_read_owner: ContextVar[tuple[asyncio.Task[Any], int] | None] = ContextVar(
+    "_read_owner", default=None
+)
+
+
+async def _read_checkpoint() -> None:
+    """Let a pending cancellation run before starting more inline work."""
+    await asyncio.sleep(0)
+    owner = _read_owner.get()
+    if owner is not None and owner[0].cancelling() > owner[1]:
+        raise asyncio.CancelledError
+
+
+async def _finish_reads(tasks: Sequence[asyncio.Future[None]]) -> None:
+    """Let cancelled workers or active output copies finish despite further cancellation."""
+    cleanup = asyncio.gather(*tasks, return_exceptions=True)
+    cancelled = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled
+
+
 async def _map_reads[T, R](
     items: Sequence[T], read: Callable[[T], Awaitable[R]], limit: int | None
 ) -> tuple[R, ...]:
     """Bound active reads and keep results in input order."""
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit}")
+    if not items:
+        return ()
     pending = enumerate(items)
     completed: list[R | None] = [None] * len(items)
     tasks: list[asyncio.Task[None]] = []
-    stopping = False
+    failure: BaseException | None = None
+
+    def stop(exc: BaseException) -> None:
+        nonlocal failure
+        if failure is None:
+            failure = exc
+            current = asyncio.current_task()
+            for task in tasks:
+                if task is not current and not task.cancelling():
+                    task.cancel()
 
     async def worker() -> None:
-        nonlocal stopping
+        current = asyncio.current_task()
         try:
             for i, item in pending:
-                if stopping:
-                    break
+                if failure is not None:
+                    return
                 completed[i] = await read(item)
-        except BaseException:
-            # Stop peers before a waiting fetch can start another decode.
-            if not stopping:
-                stopping = True
-                current = asyncio.current_task()
-                for task in tasks:
-                    if task is not current and not task.cancelling():
-                        task.cancel()
-            raise
+                # A getter can cancel itself and return without suspending.
+                # A handled TaskGroup error can also leave a nonzero count.
+                if current is not None and current.cancelling():
+                    await asyncio.sleep(0)
+        except BaseException as exc:  # noqa: BLE001 - re-raised after all peers finish
+            stop(exc)
 
-    count = min(limit or len(items), len(items))
-    for _ in range(count):
-        task = asyncio.create_task(worker())
-        tasks.append(task)
-        if task.done():  # An eager task factory already exhausted the input or failed.
-            break
+    # A caller may have already handled an earlier cancellation.
+    owner = asyncio.current_task()
+    owner_token = _read_owner.set((owner, owner.cancelling()) if owner is not None else None)
     try:
-        await asyncio.gather(*tasks)
-    except BaseException:
-        # Peers have already been cancelled. Cancelling again can interrupt
-        # a store's asynchronous cleanup.
-        await asyncio.gather(*tasks, return_exceptions=True)
+        for _ in range(min(limit or len(items), len(items))):
+            task = asyncio.create_task(worker())
+            tasks.append(task)
+            if task.done():  # An eager task factory exhausted the input or failed.
+                break
+        # Only stop() cancels the workers. Repeated caller cancellation must
+        # not interrupt a getter that is already cleaning up.
+        await asyncio.wait(tasks)
+    except BaseException as exc:
+        stop(exc)
+        await _finish_reads(tasks)
         raise
-    # On success every slot has been filled, including valid None results.
+    finally:
+        _read_owner.reset(owner_token)
+    if failure is not None:
+        raise failure
     return cast("tuple[R, ...]", tuple(completed))
 
 

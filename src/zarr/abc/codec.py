@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from abc import abstractmethod
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, runtime_checkable
@@ -9,7 +8,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from zarr.abc.metadata import Metadata
 from zarr.core.buffer import Buffer, NDBuffer
-from zarr.core.common import NamedConfig, _map_reads, concurrent_map
+from zarr.core.common import NamedConfig, _map_reads, _read_checkpoint, _read_limit, concurrent_map
 from zarr.core.config import config
 
 if TYPE_CHECKING:
@@ -270,14 +269,15 @@ class ArrayBytesCodecPartialDecodeMixin:
         Iterable[NDBuffer | None]
         """
         batch = list(batch_info)
+        limit = _read_limit()
         if len(batch) == 1:
             # Keep a cancellation point even when the store completes inline.
-            await asyncio.sleep(0)
+            await _read_checkpoint()
             return [await self._decode_partial_single(*batch[0])]
         return await _map_reads(
             batch,
             lambda item: self._decode_partial_single(*item),
-            config.get("async.concurrency"),
+            limit,
         )
 
 
