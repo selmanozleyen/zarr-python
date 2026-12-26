@@ -1198,3 +1198,124 @@ def test_sync_io_capability_gates_fused_paths(
     else:
         assert calls["write_sync"] == 0, "non-sync store took the sync write path"
         assert calls["read_sync"] == 0, "non-sync store took the sync read path"
+
+
+async def test_async_fused_limits_pending_decodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fast store cannot enqueue the entire selection ahead of the decoder."""
+    import threading
+
+    with zarr_config.set(
+        {
+            "codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline",
+            "async.concurrency": 2,
+            "codec_pipeline.max_workers": 2,
+        }
+    ):
+        data = np.arange(64, dtype="i4")
+        a = zarr.create_array({}, data=data, chunks=(4,), compressors=[ZstdCodec()])
+        monkeypatch.setattr(a.store, "_supports_sync_io", False, raising=False)
+        get = a.store.get
+        decode = ChunkTransform.decode_chunk
+        fetched = 0
+        decoded: list[None] = []
+        release = threading.Event()
+
+        async def counted(*args: Any, **kwargs: Any) -> Any:
+            nonlocal fetched
+            fetched += 1
+            if fetched == 4:
+                asyncio.get_running_loop().call_soon(release.set)
+            assert fetched - len(decoded) <= 4
+            return await get(*args, **kwargs)
+
+        def delayed(*args: Any, **kwargs: Any) -> Any:
+            assert release.wait(5)
+            chunk = decode(*args, **kwargs)
+            decoded.append(None)
+            return chunk
+
+        monkeypatch.setattr(a.store, "get", counted)
+        monkeypatch.setattr(ChunkTransform, "decode_chunk", delayed)
+        try:
+            result = await a.async_array.getitem(slice(None, None, 4))
+        finally:
+            release.set()
+        np.testing.assert_array_equal(result, data[::4])
+        assert fetched == len(decoded) == 16
+
+
+@pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
+async def test_async_fused_stops_siblings(
+    failure: type[BaseException], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with zarr_config.set(
+        {
+            "codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline",
+            "async.concurrency": 2,
+            "codec_pipeline.max_workers": 2,
+        }
+    ):
+        a = zarr.create_array({}, data=np.arange(4), chunks=(1,), compressors=[ZstdCodec()])
+        monkeypatch.setattr(a.store, "_supports_sync_io", False, raising=False)
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def get(key: str, *args: Any, **kwargs: Any) -> Any:
+            if key == "c/0":
+                await started.wait()
+                raise failure
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                # A second cancel during asynchronous cleanup would skip this release.
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                stopped.set()
+
+        monkeypatch.setattr(a.store, "get", get)
+        with pytest.raises(failure):
+            await asyncio.wait_for(a.async_array.getitem(slice(None)), 5)
+        assert stopped.is_set()
+
+
+@pytest.mark.parametrize("failure", [None, OSError, asyncio.CancelledError])
+async def test_async_fused_fetch_handoff(
+    failure: type[BaseException] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hand off the fetch slot before inline decode, unless the first read failed."""
+    with zarr_config.set(
+        {
+            "codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline",
+            "async.concurrency": 1,
+            "codec_pipeline.max_workers": 1,
+        }
+    ):
+        data = np.arange(8, dtype="i4")
+        a = zarr.create_array({}, data=data, chunks=(4,), compressors=[ZstdCodec()])
+        monkeypatch.setattr(a.store, "_supports_sync_io", False, raising=False)
+        read = a.store.get
+        decode = ChunkTransform.decode_chunk
+        events = []
+
+        async def get(key: str, *args: Any, **kwargs: Any) -> Any:
+            events.append(key)
+            if key == "c/0":
+                await asyncio.sleep(0)
+                if failure is not None:
+                    raise failure
+            return await read(key, *args, **kwargs)
+
+        def record(*args: Any, **kwargs: Any) -> Any:
+            events.append("decode")
+            return decode(*args, **kwargs)
+
+        monkeypatch.setattr(a.store, "get", get)
+        monkeypatch.setattr(ChunkTransform, "decode_chunk", record)
+        if failure is None:
+            np.testing.assert_array_equal(await a.async_array.getitem(slice(None)), data)
+            assert events == ["c/0", "c/1", "decode", "decode"]
+        else:
+            with pytest.raises(failure):
+                await a.async_array.getitem(slice(None))
+            assert events == ["c/0"]
