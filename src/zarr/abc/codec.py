@@ -210,6 +210,9 @@ class BaseCodec[CI: CodecInput, CO: CodecOutput](Metadata):
         Returns
         -------
         Iterable[CI | None]
+            In a plain list or tuple each result must remain valid independently.
+            A streaming decoder may reuse a result buffer when the iterator
+            advances. Consumers retaining streamed results must copy them first.
         """
         return await _batching_helper(self._decode_single, chunks_and_specs)
 
