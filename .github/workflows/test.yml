@@ -85,6 +85,14 @@ jobs:
         HATCH_ENV: test.py${{ matrix.python-version }}-${{ matrix.dependency-set }}
       run: |
         just coverage
+    - name: Test interval reads with the in-tree indexing package
+      if: ${{ matrix.dependency-set == 'optional' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' }}
+      env:
+        HATCH_ENV: test.py3.12-optional
+      run: |
+        export PYTHONPATH="$PWD/packages/zarr-indexing/src"
+        hatch run python -c "from zarr_indexing import Intervals"
+        hatch run python -m pytest -q tests/test_interval_reads.py
     - name: Upload coverage
       if: ${{ matrix.dependency-set == 'optional' && matrix.os == 'ubuntu-latest' }}
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

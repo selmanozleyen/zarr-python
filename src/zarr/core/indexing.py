@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import numbers
+import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -33,6 +34,8 @@ from zarr.errors import (
 )
 
 if TYPE_CHECKING:
+    from zarr_indexing import IndexTransform, Intervals
+
     from zarr.core.array import AsyncArray
     from zarr.core.buffer import NDArrayLikeOrScalar
     from zarr.core.chunk_grids import ChunkGrid, DimensionGrid
@@ -47,6 +50,10 @@ BasicSelection = BasicSelector | tuple[BasicSelector, ...]  # also used for Bloc
 CoordinateSelection = IntSequence | tuple[IntSequence, ...]
 MaskSelection = npt.NDArray[np.bool_]
 OrthogonalSelection = Selector | tuple[Selector, ...]
+if TYPE_CHECKING:
+    OrthogonalReadSelection = Selector | Intervals | tuple[Selector | Intervals, ...]
+else:
+    OrthogonalReadSelection = OrthogonalSelection
 Selection = BasicSelection | CoordinateSelection | MaskSelection | OrthogonalSelection
 CoordinateSelectionNormalized = tuple[npt.NDArray[np.intp], ...]
 SelectionNormalized = tuple[Selector, ...] | ArrayOfIntOrBool
@@ -989,14 +996,72 @@ def oindex_set(a: npt.NDArray[Any], selection: Selection, value: Any) -> None:
 
 
 @dataclass(frozen=True)
+class _IntervalDimIndexer:
+    """Translate a factored interval axis into ordinary Zarr projections."""
+
+    transform: IndexTransform
+    grid: DimensionGrid
+
+    @property
+    def nitems(self) -> int:
+        return self.transform.domain.shape[0]
+
+    def __iter__(self) -> Iterator[ChunkDimProjection]:
+        from zarr_indexing import IntervalSet, plan_chunks
+        from zarr_indexing.intervals import concat_ranges
+
+        (axis,) = plan_chunks(self.transform, (self.grid,)).partition().sets
+        if not isinstance(axis, IntervalSet):
+            raise TypeError("Expected an interval partition for a multi-run selection")
+        for row, coord in enumerate(axis.chunk.tolist()):
+            span = axis.run(row)
+            starts = axis.local_start[span]
+            lengths = axis.extent[span]
+            origins = axis.origin[span]
+            if len(starts) == 1:
+                start, size, pos = int(starts[0]), int(lengths[0]), int(origins[0])
+                yield ChunkDimProjection(
+                    coord,
+                    slice(start, start + size),
+                    slice(pos, pos + size),
+                    size == self.grid.data_size(coord),
+                )
+            else:
+                # Pieces are in request order. Only a visit to another chunk
+                # between pieces leaves a gap in the destination.
+                first = int(origins[0])
+                stop = int(origins[-1]) + int(lengths[-1])
+                destination = (
+                    slice(first, stop)
+                    if stop - first == lengths.sum()
+                    else concat_ranges(origins, origins + lengths)
+                )
+                yield ChunkDimProjection(
+                    coord, concat_ranges(starts, starts + lengths), destination, False
+                )
+
+
+type _OrthogonalDim = (
+    IntDimIndexer | SliceDimIndexer | IntArrayDimIndexer | BoolArrayDimIndexer | _IntervalDimIndexer
+)
+
+
+@dataclass(frozen=True)
 class OrthogonalIndexer(Indexer):
-    dim_indexers: list[IntDimIndexer | SliceDimIndexer | IntArrayDimIndexer | BoolArrayDimIndexer]
+    dim_indexers: list[_OrthogonalDim]
     dim_grids: tuple[DimensionGrid, ...]
     shape: tuple[int, ...]
     is_advanced: bool
     drop_axes: tuple[int, ...]
 
-    def __init__(self, selection: Selection, shape: tuple[int, ...], chunk_grid: ChunkGrid) -> None:
+    def __init__(
+        self,
+        selection: Selection | OrthogonalReadSelection,
+        shape: tuple[int, ...],
+        chunk_grid: ChunkGrid,
+        *,
+        for_read: bool = False,
+    ) -> None:
         dim_grids = chunk_grid._dimensions
 
         # handle ellipsis
@@ -1006,11 +1071,9 @@ class OrthogonalIndexer(Indexer):
         selection = replace_lists(selection)
 
         # setup per-dimension indexers
-        dim_indexers: list[
-            IntDimIndexer | SliceDimIndexer | IntArrayDimIndexer | BoolArrayDimIndexer
-        ] = []
+        dim_indexers: list[_OrthogonalDim] = []
         for dim_sel, dim_len, dim_grid in zip(selection, shape, dim_grids, strict=True):
-            dim_indexer: IntDimIndexer | SliceDimIndexer | IntArrayDimIndexer | BoolArrayDimIndexer
+            dim_indexer: _OrthogonalDim
             if is_integer(dim_sel):
                 dim_indexer = IntDimIndexer(dim_sel, dim_len, dim_grid)
 
@@ -1023,6 +1086,22 @@ class OrthogonalIndexer(Indexer):
             elif is_bool_array(dim_sel):
                 dim_indexer = BoolArrayDimIndexer(dim_sel, dim_len, dim_grid)
 
+            elif for_read and isinstance(dim_sel, _IntervalDimIndexer):
+                dim_indexer = dim_sel
+
+            elif (
+                for_read
+                and (zi := sys.modules.get("zarr_indexing.intervals")) is not None
+                and isinstance(dim_sel, zi.Intervals)
+            ):
+                from zarr_indexing.boundary import normalize_intervals
+
+                axis = normalize_intervals(dim_sel, dim_len)
+                dim_indexer = (
+                    SliceDimIndexer(axis, dim_len, dim_grid)
+                    if isinstance(axis, slice)
+                    else _IntervalDimIndexer(axis, dim_grid)
+                )
             else:
                 raise IndexError(
                     "unsupported selection item for orthogonal indexing; "
@@ -1063,12 +1142,18 @@ class OrthogonalIndexer(Indexer):
             if self.is_advanced:
                 # NumPy can handle a single array-indexed dimension directly,
                 # which preserves full slices and avoids an
-                # unnecessary advanced-indexing copy. Integer-indexed
-                # dimensions still need the ix_ path for downstream squeezing.
+                # unnecessary advanced-indexing copy.
                 # Example: we skip `ix_` for array[:, :, [1, 2, 3]]
                 n_array_dims = sum(isinstance(sel, np.ndarray) for sel in chunk_selection)
 
-                if n_array_dims > 1 or self.drop_axes:
+                if not n_array_dims and self.drop_axes:
+                    # Contiguous interval pieces are slices. Keep dropped axes
+                    # for the pipeline's squeeze without expanding ix_ arrays.
+                    chunk_selection = tuple(
+                        slice(sel, sel + 1) if isinstance(sel, int) else sel
+                        for sel in chunk_selection
+                    )
+                elif n_array_dims > 1 or self.drop_axes:
                     # N.B., numpy doesn't support orthogonal indexing directly
                     # for multiple array-indexed dimensions, so we need to
                     # convert the orthogonal selection into coordinate arrays.
@@ -1091,14 +1176,14 @@ class OIndex:
     array: AnyArray
 
     # TODO: develop Array generic and move zarr.Array[np.intp] | zarr.Array[np.bool_] to ArrayOfIntOrBool
-    def __getitem__(self, selection: OrthogonalSelection | AnyArray) -> NDArrayLikeOrScalar:
+    def __getitem__(self, selection: OrthogonalReadSelection | AnyArray) -> NDArrayLikeOrScalar:
         from zarr.core.array import Array
 
         # if input is a Zarr array, we materialize it now.
         if isinstance(selection, Array):
             selection = _zarr_array_to_int_or_bool_array(selection)
 
-        fields, new_selection = pop_fields(selection)
+        fields, new_selection = pop_fields(cast("OrthogonalSelection", selection))
         new_selection = ensure_tuple(new_selection)
         new_selection = replace_lists(new_selection)
         return self.array.get_orthogonal_selection(
@@ -1118,14 +1203,14 @@ class OIndex:
 class AsyncOIndex[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
     array: AsyncArray[T_ArrayMetadata]
 
-    async def getitem(self, selection: OrthogonalSelection | AnyArray) -> NDArrayLikeOrScalar:
+    async def getitem(self, selection: OrthogonalReadSelection | AnyArray) -> NDArrayLikeOrScalar:
         from zarr.core.array import Array
 
         # if input is a Zarr array, we materialize it now.
         if isinstance(selection, Array):
             selection = _zarr_array_to_int_or_bool_array(selection)
 
-        fields, new_selection = pop_fields(selection)
+        fields, new_selection = pop_fields(cast("OrthogonalSelection", selection))
         new_selection = ensure_tuple(new_selection)
         new_selection = replace_lists(new_selection)
         return await self.array.get_orthogonal_selection(

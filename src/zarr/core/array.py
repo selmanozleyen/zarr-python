@@ -100,6 +100,7 @@ from zarr.core.indexing import (
     MaskSelection,
     OIndex,
     OrthogonalIndexer,
+    OrthogonalReadSelection,
     OrthogonalSelection,
     Selection,
     VIndex,
@@ -1545,7 +1546,7 @@ class AsyncArray[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
 
     async def get_orthogonal_selection(
         self,
-        selection: OrthogonalSelection,
+        selection: OrthogonalReadSelection,
         *,
         out: NDBuffer | None = None,
         fields: Fields | None = None,
@@ -1553,7 +1554,7 @@ class AsyncArray[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
     ) -> NDArrayLikeOrScalar:
         if prototype is None:
             prototype = default_buffer_prototype()
-        indexer = OrthogonalIndexer(selection, self.metadata.shape, self._chunk_grid)
+        indexer = OrthogonalIndexer(selection, self.metadata.shape, self._chunk_grid, for_read=True)
         return await _get_selection(
             self.store_path,
             self.metadata,
@@ -3106,7 +3107,7 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
 
     def get_orthogonal_selection(
         self,
-        selection: OrthogonalSelection,
+        selection: OrthogonalReadSelection,
         *,
         out: NDBuffer | None = None,
         fields: Fields | None = None,
@@ -3116,13 +3117,14 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         example, if an array has 2 dimensions, allows selecting specific rows and/or
         columns. The selection for each dimension can be either an integer (indexing a
         single item), a slice, an array of integers, or a Boolean array where True
-        values indicate a selection.
+        values indicate a selection. With a version of `zarr-indexing` that
+        provides `Intervals`, reads also accept ordered half-open runs.
 
         Parameters
         ----------
         selection : tuple
             A selection for each dimension of the array. May be any combination of int,
-            slice, integer array or Boolean array.
+            slice, integer array, Boolean array or `zarr_indexing.Intervals`.
         out : NDBuffer, optional
             If given, load the selected data directly into this buffer.
         fields : str or sequence of str, optional
@@ -3229,7 +3231,7 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         """
         if prototype is None:
             prototype = default_buffer_prototype()
-        indexer = OrthogonalIndexer(selection, self.shape, self._chunk_grid)
+        indexer = OrthogonalIndexer(selection, self.shape, self._chunk_grid, for_read=True)
         return sync(
             self.async_array._get_selection(
                 indexer=indexer, out=out, fields=fields, prototype=prototype
