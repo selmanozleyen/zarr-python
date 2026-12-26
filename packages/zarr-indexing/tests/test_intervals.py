@@ -377,6 +377,27 @@ def test_fragmented_interval_placement(starts: list[int], contiguous: bool) -> N
     np.testing.assert_array_equal(out, data[runs.indices()])
 
 
+@pytest.mark.parametrize("width", [8, 1_000_000])
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_interval_reuse_depends_on_selected_points(width: int, interleaved: bool) -> None:
+    # Each row selects four points. A contiguous destination leaves space
+    # for another source row, even when the underlying chunks are very wide.
+    starts = np.array([0, 4, width, width + 4, 2 * width, 2 * width + 4])
+    if interleaved:
+        starts = starts.reshape(3, 2).T.ravel()
+    shape = (2, 3 * width)
+    grids = dimension_grids_from_chunks((1, width), shape=shape)
+    t = IndexTransform.from_shape(shape).oindex[:, Intervals(starts, starts + 2)]
+    partition = plan_chunks(t, grids).partition()
+    projections = list(partition)
+    assert [p.chunk_coords for p in projections] == list(np.ndindex((2, 3)))
+    maps = [p.chunk_transform.output[1] for p in projections]
+    assert maps[0] is maps[3]
+    assert (maps[1] is maps[4]) == (not interleaved)
+    assert maps[2] is not maps[5]
+    assert next(iter(partition)).chunk_transform.output[1] is not maps[0]
+
+
 def test_strided_view_falls_back_to_the_index_list() -> None:
     source = np.arange(40)
     view = LazyArray.from_numpy(source).with_parts((8,))[::2].oindex[Intervals([3, 0], [6, 2])]
