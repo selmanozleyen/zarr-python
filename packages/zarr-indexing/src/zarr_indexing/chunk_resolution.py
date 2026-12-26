@@ -1102,18 +1102,38 @@ class GridPartition:
 
     def _iter_factorized(self) -> Iterator[ChunkProjection]:
         base_cell_maps, unbound_ok = self._unbound()
-        # Multiple fragments in one chunk may need explicit indices. Build
-        # only the current projection, even alongside strided or indexed axes.
         if any(isinstance(axis, IntervalSet) for axis in self.sets):
-            # Reuse an expanded row across adjacent projections without retaining
-            # every row of a large selection.
+            # In row-major order only axes with an outer loop can revisit a row.
+            saved: dict[tuple[int, int], _AxisPiece] = {}
+            # Budget one average row of source and destination indices per
+            # recurring axis. The request shape includes repeated positions.
+            remaining = {
+                d: 2 * self.transform.domain.shape[axis.input_dimension] // len(axis)
+                for d, axis in enumerate(self.sets)
+                if isinstance(axis, IntervalSet)
+                and len(axis) > 1
+                and math.prod(self.row_shape[:d]) > 1
+            }
+
+            def piece(d: int, row: int) -> _AxisPiece:
+                if d not in remaining:
+                    return self._pieces(self.sets[d], row)
+                if (d, row) in saved:
+                    return saved[d, row]
+                result = self._pieces(self.sets[d], row)
+                _, _, _, _, count, chunk, cell, _ = result
+                if isinstance(chunk, ArrayMap):
+                    cost = count + (count if isinstance(cell, ArrayMap) else 0)
+                    if cost <= remaining[d]:
+                        saved[d, row] = result
+                        remaining[d] -= cost
+                return result
+
             previous: tuple[int, ...] = ()
             pieces: list[_AxisPiece] = []
             for rows in np.ndindex(self.row_shape):
                 pieces = [
-                    pieces[d]
-                    if previous and previous[d] == row
-                    else self._pieces(self.sets[d], row)
+                    pieces[d] if previous and previous[d] == row else piece(d, row)
                     for d, row in enumerate(rows)
                 ]
                 previous = rows
