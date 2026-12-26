@@ -7,7 +7,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from itertools import batched, chain, pairwise
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 from warnings import warn
 
 from zarr.abc.codec import (
@@ -20,6 +20,7 @@ from zarr.abc.codec import (
     CodecPipeline,
     GetResult,
     ReadRequest,
+    SupportsReadMany,
 )
 from zarr.core.chunk_utils import (
     ChunkTransform,
@@ -774,13 +775,42 @@ async def _revoke_placements(group: Sequence[_GroupedRead]) -> None:
         raise cancelled
 
 
+class _SupportsRead(Protocol):
+    async def read(
+        self,
+        batch_info: Sequence[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]],
+        out: NDBuffer,
+        /,
+        *,
+        drop_axes: tuple[int, ...],
+    ) -> tuple[GetResult, ...]: ...
+
+
+async def read_many(
+    pipeline: _SupportsRead, requests: Sequence[ReadRequest]
+) -> tuple[tuple[GetResult, ...], ...]:
+    """Use optional pipeline batching or call read in order with its usual cancellation behavior."""
+    if isinstance(pipeline, SupportsReadMany):
+        return await pipeline.read_many(requests)
+    return await _read_sequentially(pipeline, requests)
+
+
+async def _read_sequentially(
+    pipeline: _SupportsRead, requests: Sequence[ReadRequest]
+) -> tuple[tuple[GetResult, ...], ...]:
+    results = []
+    for batch, out, drop_axes in requests:
+        results.append(await pipeline.read(batch, out, drop_axes=drop_axes))
+    return tuple(results)
+
+
 class _BuiltinPipeline(CodecPipeline):
     """Use the same scheduler and decoders for single and multi-output reads."""
 
     async def read_many(self, requests: Sequence[ReadRequest]) -> tuple[tuple[GetResult, ...], ...]:
         # A subclass may customize read, read_batch or read_sync.
         if type(self) is not BatchedCodecPipeline and type(self) is not FusedCodecPipeline:
-            return await super().read_many(requests)
+            return await _read_sequentially(self, requests)
         batch, order, single_store = _plan_reads(requests, partial=self.supports_partial_decode)
         if not batch:
             return tuple(() for _ in requests)
