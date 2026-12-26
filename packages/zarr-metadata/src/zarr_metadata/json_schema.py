@@ -28,14 +28,14 @@ json_schema(GzipCodecConfiguration)
 #  'required': ['level'], 'additionalProperties': False}
 ```
 
-**One v3 declaration.** `declaration_json_schema_v3(kind, context=None)` writes one declaration
+**One v3 declaration.** `declaration_json_schema_v3(kind, context=...)` writes one declaration
 read as `kind` in the scope `context`: a declaration that a definition in
 scope reads, or a name that no definition claims, with any
 configuration.
 
-**A whole `zarr.json`.** `node_metadata_json_schema_v3(context=None)`
+**A whole `zarr.json`.** `node_metadata_json_schema_v3(context=...)`
 writes a whole v3 `zarr.json`, array or group, as the scope reads it
-(`CORE_AND_EXTENSIONS_CONTEXT` when none is given). Its declarations are written
+(`CORE_AND_EXTENSIONS_CONTEXT` by default). Its declarations are written
 as the scope reads them. For each definition, the schema accepts its
 declaration (its name, its configuration as its TypedDict declares it,
 including bounds, a `must_understand` of `true`, and its bare name when

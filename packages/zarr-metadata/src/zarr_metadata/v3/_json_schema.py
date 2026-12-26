@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from zarr_metadata._common import EmptyConfiguration
 from zarr_metadata._typed_json import Schemas, is_alias
-from zarr_metadata.definition._context import scoped
+from zarr_metadata.definition._context import require_context
 from zarr_metadata.definition._definition import Definition, as_kind, declaration_kind
 from zarr_metadata.definition._envelope import EXTENSION_NAME_SCHEMA_PATTERN
 from zarr_metadata.v3._context import ZarrV3Context, ZarrV3Kind, is_v3_kind
@@ -46,9 +46,9 @@ valid name, would be read as raw bits.
 
 
 def declaration_json_schema_v3(
-    kind: type[ZarrV3Kind], *, context: ZarrV3Context | None = None
+    kind: type[ZarrV3Kind], *, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
 ) -> JSONSchema:
-    """The JSON Schema of one declaration read as `kind` in `context` (`CORE_AND_EXTENSIONS_CONTEXT` when none is given): everything `resolve` checks, except the rules. A scope of another format raises `TypeError`, as it does for every v3 reader. An extra field is written as the member alone, `{key: value}`.
+    """The JSON Schema of one declaration read as `kind` in `context` (`CORE_AND_EXTENSIONS_CONTEXT` by default): everything `resolve` checks, except the rules. A scope of another format raises `TypeError`, as it does for every v3 reader. An extra field is written as the member alone, `{key: value}`.
 
     The schema accepts a declaration that one of the definitions in scope reads
     (its name, its configuration as the TypedDict declares it, an optional
@@ -71,7 +71,7 @@ def declaration_json_schema_v3(
             "Zarr v3 declarations only"
         )
         raise TypeError(msg)
-    context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+    require_context(context, ZarrV3Context)
     schemas = Schemas(declaration_schemas(context))
     if issubclass(asked, (ArrayExtraFieldDefinition, GroupExtraFieldDefinition)):
         return schemas.document(_extra_field_schema(asked, context, schemas))
@@ -192,7 +192,9 @@ def _unclaimed(table: Mapping[str, Definition[Any]]) -> list[JSONValue]:
     return [name, envelope]
 
 
-def node_metadata_json_schema_v3(*, context: ZarrV3Context | None = None) -> JSONSchema:
+def node_metadata_json_schema_v3(
+    *, context: ZarrV3Context = CORE_AND_EXTENSIONS_CONTEXT
+) -> JSONSchema:
     """The JSON Schema of a v3 `zarr.json` read in `context`: an array document or a group document, as `read_node_metadata_v3` reads it, except for the rules.
 
     Use it in an editor that validates a `zarr.json` while it is
@@ -222,7 +224,7 @@ def node_metadata_json_schema_v3(*, context: ZarrV3Context | None = None) -> JSO
     arrays as lists. A model's `to_json` returns tuples, and a Python
     validator does not accept tuples as arrays.
     """
-    context = scoped(context, CORE_AND_EXTENSIONS_CONTEXT)
+    require_context(context, ZarrV3Context)
     schemas = Schemas(_documents(context))
     array = schemas.of(ZarrV3ArrayMetadataJSON)
     group = schemas.of(ZarrV3GroupMetadataJSON)

@@ -233,6 +233,37 @@ def test_read_many_protocol_requires_an_implementation() -> None:
     assert isabstract(Incomplete)
 
 
+async def test_read_many_snapshots_legacy_statuses() -> None:
+    from zarr.abc.codec import GetResult
+
+    class Legacy:
+        status = GetResult(status="missing")
+
+        async def read(self, *args: Any, **kwargs: Any) -> tuple[GetResult]:
+            args[1].as_numpy_array().fill(0)
+            self.status["status"] = "present" if args[0][0][0].path.endswith("/1") else "missing"
+            return (self.status,)
+
+    a = zarr.create_array({}, shape=(4,), chunks=(2,), dtype="i4")
+    result = await read_many(Legacy(), _requests(a, [slice(0, 2), slice(2, 4)]))
+    assert result == (({"status": "missing"},), ({"status": "present"},))
+
+
+def test_registration_does_not_keep_local_classes_alive() -> None:
+    import gc
+    import weakref
+
+    class Local:
+        async def read_many(self, requests: Sequence[ReadRequest]) -> None:
+            pass
+
+    ref = weakref.ref(Local)
+    register_read_many(Local)
+    del Local
+    gc.collect()
+    assert ref() is None
+
+
 async def test_read_many_requires_exact_registration() -> None:
     a = zarr.create_array({}, data=np.arange(4), chunks=(2,))
     pipeline = a.async_array.codec_pipeline
@@ -695,6 +726,178 @@ async def test_batched_partial_read_yields_to_cancellation(
         with pytest.raises(asyncio.CancelledError):
             await task
         assert 0 < calls <= 2
+
+
+@pytest.mark.parametrize("partial", [False, True])
+async def test_read_many_codec_can_retry_a_failed_batch(partial: bool) -> None:
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+
+    data = np.arange(1, 17)
+    a = zarr.create_array(
+        {}, data=data, chunks=(1,), compressors=None if partial else [GzipCodec()]
+    )
+    retries = []
+
+    class RetryingBytes(BytesCodec):
+        async def decode_partial(self, batch_info: Any) -> Any:
+            batch = list(batch_info)
+            try:
+                return await super().decode_partial(batch)
+            except OSError:
+                retries.append("partial")
+                return await super().decode_partial(batch)
+
+    class RetryingGzip(GzipCodec):
+        async def decode(self, chunks_and_specs: Any) -> Any:
+            batch = list(chunks_and_specs)
+            try:
+                return await super().decode(batch)
+            except OSError:
+                retries.append("full")
+                return await super().decode(batch)
+
+    codec: Any = RetryingBytes() if partial else RetryingGzip()
+    method = "_decode_partial_single" if partial else "_decode_single"
+    decode = getattr(codec, method)
+    first = True
+
+    async def transient(*args: Any, **kwargs: Any) -> Any:
+        nonlocal first
+        if first:
+            first = False
+            raise OSError("transient")
+        return await decode(*args, **kwargs)
+
+    object.__setattr__(codec, method, transient)
+    pipeline = BatchedCodecPipeline.from_codecs(
+        [codec] if partial else [BytesCodec(), codec], batch_size=4
+    )
+    requests = _requests(a, [slice(0, 8), slice(8, 16)])
+    with zarr_config.set({"async.concurrency": 2}):
+        await asyncio.wait_for(read_many(pipeline, requests), timeout=5)
+    assert retries == ["partial" if partial else "full"]
+    np.testing.assert_array_equal(np.concatenate([r.out.as_numpy_array() for r in requests]), data)
+
+
+async def test_nested_partial_read_during_cancel() -> None:
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+
+    started = asyncio.Event()
+    finished = []
+
+    class Cleanup(BytesCodec):
+        async def decode_partial(self, batch_info: Any) -> Any:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await super().decode_partial(batch_info)
+                finished.append(True)
+
+    a = zarr.create_array({}, data=np.arange(4), chunks=(1,), compressors=None)
+    pipeline = BatchedCodecPipeline.from_codecs([Cleanup()], batch_size=2)
+    task = asyncio.create_task(read_many(pipeline, _requests(a, [slice(0, 2), slice(2, 4)])))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    done, _ = await asyncio.wait([task], timeout=5)
+    assert task in done
+    assert task.cancelled()
+    assert finished
+
+
+async def test_packing_a_gap_does_not_split_later_overlaps(pipeline_class: str) -> None:
+    from unittest.mock import patch
+
+    from zarr.codecs import ZstdCodec
+
+    data = np.arange(2048, dtype="i4")
+    a = zarr.create_array({}, data=data, chunks=(16,), shards=(2048,), compressors=[ZstdCodec()])
+    keys = [slice(0, 1), slice(15, 1536), slice(16, 1600)]
+    requests = _requests(a, keys)
+    with patch.object(
+        ZstdCodec, "_decode_sync", autospec=True, side_effect=ZstdCodec._decode_sync
+    ) as decode:
+        await read_many(a.async_array.codec_pipeline, requests)
+    # The first chunk can be read twice, but the overlap is decoded only once.
+    assert decode.call_count <= 101
+    for request, key in zip(requests, keys, strict=True):
+        np.testing.assert_array_equal(request.out.as_numpy_array(), data[key])
+
+
+async def test_read_many_drains_failed_codec_batch() -> None:
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+
+    a = zarr.create_array({}, data=np.arange(1, 5), chunks=(1,), compressors=[GzipCodec()])
+    codec = GzipCodec()
+    started, drained = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def decode(*args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await started.wait()
+            raise OSError("failed decode")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            drained.set()
+
+    object.__setattr__(codec, "_decode_single", decode)
+    pipeline = BatchedCodecPipeline.from_codecs([BytesCodec(), codec], batch_size=4)
+    requests = _requests(a, [slice(0, 2), slice(2, 4)])
+    with zarr_config.set({"async.concurrency": 2}), pytest.raises(OSError, match="failed decode"):
+        await asyncio.wait_for(read_many(pipeline, requests), timeout=5)
+    assert calls == 2
+    assert drained.is_set()
+
+
+@pytest.mark.parametrize("limit", [-1, 0])
+async def test_fused_async_validates_limit_before_get(
+    limit: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with zarr_config.set({"codec_pipeline.path": pipeline_paths[1]}):
+        a = zarr.create_array({}, shape=(4,), chunks=(1,), dtype="i4", compressors=[GzipCodec()])
+        monkeypatch.setattr(a.store, "_supports_sync_io", False, raising=False)
+
+        async def unexpected(*args: Any, **kwargs: Any) -> None:
+            pytest.fail("GET issued with invalid concurrency")
+
+        monkeypatch.setattr(a.store, "get", unexpected)
+        requests = _requests(a, [slice(0, 2), slice(2, 4)])
+        with (
+            zarr_config.set({"async.concurrency": limit}),
+            pytest.raises(ValueError, match="limit"),
+        ):
+            await read_many(a.async_array.codec_pipeline, requests)
+
+
+async def test_cancel_packed_read_revokes_inner_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    from zarr.core.chunk_utils import _ReadTargets
+    from zarr.core.codec_pipeline import FusedCodecPipeline
+
+    data = np.arange(128 * 4).reshape(128, 4)
+    with zarr_config.set({"codec_pipeline.path": pipeline_paths[1]}):
+        a = zarr.create_array({}, data=data, chunks=(64, 1), shards=(128, 4))
+        monkeypatch.setattr(a.store, "_supports_sync_io", False, raising=False)
+        pipeline = a.async_array.codec_pipeline
+        assert isinstance(pipeline, FusedCodecPipeline)
+        execute = FusedCodecPipeline._execute_read
+        inner: list[Any] = []
+
+        async def cancel_inner(self: Any, batch: Any, out: Any, *args: Any, **kwargs: Any) -> Any:
+            if self is pipeline:
+                return await execute(self, batch, out, *args, **kwargs)
+            inner.extend(item[3] for item in batch)
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(FusedCodecPipeline, "_execute_read", cancel_inner)
+        with pytest.raises(asyncio.CancelledError):
+            await read_many(pipeline, _requests(a, [slice(0, 1), slice(63, 64)]))
+        assert len(inner) == 4
+        assert all(isinstance(target, _ReadTargets) and not target.placements for target in inner)
 
 
 async def test_fused_missing_reads_yield_to_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:

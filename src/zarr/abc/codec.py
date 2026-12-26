@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from abc import abstractmethod
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypeGuard, runtime_checkable
@@ -9,7 +8,14 @@ from typing_extensions import ReadOnly, TypedDict
 
 from zarr.abc.metadata import Metadata
 from zarr.core.buffer import Buffer, NDBuffer
-from zarr.core.common import NamedConfig, _map_reads, concurrent_map
+from zarr.core.common import (
+    NamedConfig,
+    _map_reads,
+    _read_checkpoint,
+    _read_limit,
+    _read_pauses,
+    concurrent_map,
+)
 from zarr.core.config import config
 
 if TYPE_CHECKING:
@@ -230,6 +236,11 @@ class BaseCodec[CI: CodecInput, CO: CodecOutput](Metadata):
             A streaming decoder may reuse a result buffer when the iterator
             advances. Consumers retaining streamed results must copy them first.
         """
+        if _read_pauses.get() is not None:
+            decode = _noop_for_none(self._decode_single)
+            return await _map_reads(
+                list(chunks_and_specs), lambda item: decode(*item), config.get("async.concurrency")
+            )
         return await _batching_helper(self._decode_single, chunks_and_specs)
 
     async def _encode_single(self, chunk_data: CI, chunk_spec: ArraySpec) -> CO | None:
@@ -298,14 +309,15 @@ class ArrayBytesCodecPartialDecodeMixin:
         Iterable[NDBuffer | None]
         """
         batch = list(batch_info)
+        limit = _read_limit()
         if len(batch) == 1:
             # Keep a cancellation point even when the store completes inline.
-            await asyncio.sleep(0)
+            await _read_checkpoint()
             return [await self._decode_partial_single(*batch[0])]
         return await _map_reads(
             batch,
             lambda item: self._decode_partial_single(*item),
-            config.get("async.concurrency"),
+            limit,
         )
 
 

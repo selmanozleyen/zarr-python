@@ -85,14 +85,14 @@ The other v3 readers work the same way:
   the model of either kind. They work like the models' own `from_json` and
   `from_key_value`.
 
-Every reader takes `context=None`. The default context of a v3 reader is
-`CORE_AND_EXTENSIONS_CONTEXT`. The default context of a v2 reader is
+Every reader takes an optional `context`. The default context of a v3 reader
+is `CORE_AND_EXTENSIONS_CONTEXT`. The default context of a v2 reader is
 `CORE_V2_CONTEXT`.
 
 ## A model is a document read in a context
 
-`ZarrV3ArrayMetadata(document, context=None)` reads the document in the
-context. With no context, it uses `CORE_AND_EXTENSIONS_CONTEXT`. If the
+`ZarrV3ArrayMetadata(document, context=...)` reads the document in the
+context. The default is `CORE_AND_EXTENSIONS_CONTEXT`. If the
 read finds problems, it raises `MetadataValidationError` with all of them.
 An invalid model is never built.
 

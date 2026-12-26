@@ -44,7 +44,7 @@ The model constructors `from_json` and `from_key_value` raise
 `MetadataValidationError` for every ingestion failure, including missing
 store keys and undecodable bytes. The v3 constructors take the same
 `context`. A v3 model is its document plus the scope it was read in.
-`ZarrV3ArrayMetadata(document, context=None)` reads the document in the
+`ZarrV3ArrayMetadata(document, context=...)` reads the document in the
 scope and raises `MetadataValidationError` with every problem, so an
 invalid model is never built. `to_json` returns the document as written.
 `replace` reads new members in the model's own scope. `with_context` and
@@ -63,7 +63,8 @@ metadata. `ZarrV3ConsolidatedMetadata` and
 `read_consolidated_metadata_v3` read those documents. The model also
 accepts node models as entries: an entry is accepted when its claims
 refine into the model's scope, and refused with a problem at its path
-otherwise. Every reader takes `context=None` for the default scope.
+otherwise. Every reader takes an optional `context`. The default
+is `CORE_AND_EXTENSIONS_CONTEXT` for v3 and `CORE_V2_CONTEXT` for v2.
 """
 
 from zarr_metadata._sentinel import UNSET

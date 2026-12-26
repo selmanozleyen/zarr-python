@@ -1171,12 +1171,15 @@ class ShardingCodec(
             for coords, src, dst, complete in indexed_chunks
         ]
         if isinstance(selection, _RowRuns):
-            await selection.pipeline._execute_read(
+            from zarr.core.codec_pipeline import _execute_grouped
+
+            await _execute_grouped(
+                selection.pipeline,
                 [
                     (getter, spec, src, _ReadTargets([(out, selection, dst, ())]), complete)
                     for getter, spec, src, dst, complete in batch
                 ],
-                None,
+                single_store=True,
             )
         else:
             await self._get_inner_pipeline(shard_spec).read(batch, out)

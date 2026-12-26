@@ -787,7 +787,7 @@ def test_a_declaration_read_without_a_problem_is_one_its_schema_accepts(
 
 def test_error_declaration_json_schema_v3_refuses_a_scope_of_another_format() -> None:
     """A v2 scope cannot read a v3 declaration, so `declaration_json_schema_v3` raises `TypeError` for one, as every v3 reader does."""
-    with pytest.raises(TypeError, match="v3 document is read in a scope of that format"):
+    with pytest.raises(TypeError, match="context: expected a ZarrV3Context, got a ZarrV2Context"):
         declaration_json_schema_v3(CodecDefinition, context=CORE_V2_CONTEXT)  # pyright: ignore[reportArgumentType]
 
 

@@ -32,7 +32,14 @@ from zarr.core.chunk_utils import (
     merge_and_encode_chunk,
     scatter_chunk,
 )
-from zarr.core.common import _map_reads, concurrent_iter, concurrent_map
+from zarr.core.common import (
+    _finish_reads,
+    _map_reads,
+    _read_checkpoint,
+    _read_limit,
+    concurrent_iter,
+    concurrent_map,
+)
 from zarr.core.config import config
 from zarr.core.decode_limit import bytes_codec_limits, with_decode_limit
 from zarr.errors import ZarrUserWarning
@@ -373,7 +380,7 @@ async def _fetch_and_place(
     workers = _resolve_max_workers()
     pool = _get_pool(workers) if workers > 1 else None
     loop = asyncio.get_running_loop()
-    limit = config.get("async.concurrency") or len(batch)
+    limit = _read_limit() or len(batch)
     fetch = asyncio.Semaphore(limit)
     # The shared thread pool may have grown under a larger previous setting.
     decode = asyncio.Semaphore(workers) if _pool_size > workers else None
@@ -392,12 +399,12 @@ async def _fetch_and_place(
             # An inline miss skips the decoder's suspension point. Yield before
             # the first fill, then once per window of outstanding reads.
             if missing == 0:
-                await asyncio.sleep(0)
+                await _read_checkpoint()
             missing = (missing + 1) % (limit + workers)
             return place(item, None)
         if pool is None:
             # Give the next GET a chance to start before decoding inline.
-            await asyncio.sleep(0)
+            await _read_checkpoint()
             chunk = transform.decode_chunk(raw, spec)
         elif decode is None:
             chunk = await loop.run_in_executor(pool, transform.decode_chunk, raw, spec)
@@ -427,7 +434,7 @@ async def _decode_grouped_partial(
         return await codec._decode_partial_single(getter, selection, spec)
 
     if len(batch) == 1:
-        await asyncio.sleep(0)
+        await _read_checkpoint()
         return [await decode(batch[0])]
     return await _map_reads(batch, decode, config.get("async.concurrency"))
 
@@ -699,6 +706,26 @@ def _row_span(selection: SelectorTuple, shape: tuple[int, ...]) -> slice | None:
 type _GroupedRead = tuple[ByteGetter, ArraySpec, SelectorTuple, _ReadTargets, bool]
 
 
+def _splits_overlap(
+    shard: ShardingCodec,
+    spec: ArraySpec,
+    start: int,
+    stop: int,
+    parts: list[tuple[int, int, slice | None]],
+    pos: int,
+) -> bool:
+    """Check the contiguous run once, before committing to pack a gap."""
+    for k in range(pos + 1, len(parts)):
+        following = parts[k][2]
+        if following is None or following.start > stop:
+            break
+        if following.stop > stop:
+            if not shard._can_pack_rows(slice(start, stop), following, spec):
+                return True
+            stop = following.stop
+    return False
+
+
 def _plan_reads(
     requests: Sequence[ReadRequest], *, partial: bool, shard: ShardingCodec | None
 ) -> tuple[list[_GroupedRead], list[list[int]], bool]:
@@ -739,7 +766,14 @@ def _plan_reads(
                 and rows is not None
                 and (span.start > rows.stop or (runs is not None and span.stop > rows.stop))
             ):
-                if shard is None or not shard._can_pack_rows(rows, span, spec):
+                if (
+                    shard is None
+                    or not shard._can_pack_rows(rows, span, spec)
+                    or (
+                        span.start > rows.stop
+                        and _splits_overlap(shard, spec, rows.start, span.stop, parts, pos)
+                    )
+                ):
                     split = True
                 elif runs is None:
                     inner = shard._get_inner_pipeline(spec)
@@ -785,21 +819,8 @@ async def _revoke_placements(group: Sequence[_GroupedRead]) -> None:
     """Detach all outputs, then let copies that already started finish."""
     copies = [targets.revoke() for _, _, _, targets, _ in group]
     active = [copy for copy in copies if copy is not None]
-    if not active:
-        return
-
-    # Workers signal completion directly, even if all executor threads are busy.
-    # Defer any further cancellation until the caller can safely reuse its buffers.
-    cleanup = asyncio.gather(*active)
-    cancelled = None
-    while not cleanup.done():
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError as exc:
-            cancelled = exc
-    cleanup.result()
-    if cancelled is not None:
-        raise cancelled
+    if active:
+        await _finish_reads(active)
 
 
 class _SupportsRead(Protocol):
@@ -825,7 +846,8 @@ async def read_many(
     for batch, out, drop_axes in requests:
         statuses = await pipeline.read(batch, out, drop_axes=drop_axes)
         if statuses is not None:
-            results.append(statuses)
+            # A legacy pipeline may reuse its metadata on the next read.
+            results.append(tuple(status.copy() for status in statuses))
     return tuple(results) if len(results) == len(requests) else None
 
 
@@ -850,15 +872,24 @@ async def _read_many(
     if not batch:
         return tuple(() for _ in requests)
 
+    results = await _execute_grouped(pipeline, batch, single_store=single_store)
+    return tuple(tuple(results[i].copy() for i in positions) for positions in order)
+
+
+async def _execute_grouped(
+    pipeline: BatchedCodecPipeline | FusedCodecPipeline,
+    batch: Sequence[_GroupedRead],
+    *,
+    single_store: bool,
+) -> tuple[GetResult, ...]:
+    """Revoke pending copies on failure, including copies into packed shard buffers."""
     try:
         if isinstance(pipeline, FusedCodecPipeline) and not single_store:
-            results = await pipeline._read_mixed(batch)
-        else:
-            results = await pipeline._execute_read(batch, None)
+            return await pipeline._read_mixed(batch)
+        return await pipeline._execute_read(batch, None)
     except BaseException:
         await _revoke_placements(batch)
         raise
-    return tuple(tuple(results[i].copy() for i in positions) for positions in order)
 
 
 @dataclass(frozen=True)
