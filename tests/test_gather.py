@@ -178,23 +178,45 @@ def test_rejects_invalid_views_before_io() -> None:
     assert store.counter["get"] == 0
 
 
-def test_gather_with_read_only_pipeline() -> None:
-    from types import SimpleNamespace
+@pytest.mark.parametrize("registered", [False, True])
+def test_gather_without_statuses(registered: bool) -> None:
+    from zarr.registry import register_read_many
 
     arr = make_array()
-    pipeline = SimpleNamespace(read=arr.async_array.codec_pipeline.read)
-    object.__setattr__(arr.async_array, "codec_pipeline", pipeline)
+    original = arr.async_array.codec_pipeline
+    calls = []
+
+    class External:
+        async def read(self, *args: Any, **kwargs: Any) -> None:
+            calls.append("one")
+            await original.read(*args, **kwargs)
+
+        async def read_many(self, requests: Any) -> None:
+            calls.append("many")
+            for batch, out, axes in requests:
+                await original.read(batch, out, drop_axes=axes)
+
+    if registered:
+        register_read_many(External)
+    object.__setattr__(arr.async_array, "codec_pipeline", External())
     first, second = gather([arr.lazy[3, ::-1], arr.lazy[1:4]])
     assert_array_equal(first, DATA[3, ::-1])
     assert_array_equal(second, DATA[1:4])
+    assert calls == (["many"] if registered else ["one", "one"])
+
+    strict = make_array(config={"read_missing_chunks": False})
+    object.__setattr__(strict.async_array, "codec_pipeline", External())
+    for count in (1, 2):
+        with pytest.raises(NotImplementedError, match="requires a codec pipeline"):
+            gather([strict.lazy[1:4]] * count)
 
 
 def test_read_many_called_once_per_array(monkeypatch: pytest.MonkeyPatch) -> None:
-    from zarr.abc.codec import SupportsReadMany
+    from zarr.core.codec_pipeline import BatchedCodecPipeline, FusedCodecPipeline
 
     left, right = make_array(), make_array()
     pipeline = left.async_array.codec_pipeline
-    assert isinstance(pipeline, SupportsReadMany)
+    assert isinstance(pipeline, BatchedCodecPipeline | FusedCodecPipeline)
     original = type(pipeline).read_many
     calls = []
 

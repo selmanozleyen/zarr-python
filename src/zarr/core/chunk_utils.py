@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from zarr.abc.codec import GetResult, SupportsSyncCodec, _codec_supports_sync
 from zarr.core.decode_limit import bytes_codec_limits, with_decode_limit
-from zarr.core.indexing import _RowTargets, is_scalar
+from zarr.core.indexing import is_scalar
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from zarr.abc.codec import Codec
     from zarr.core.array_spec import ArraySpec
     from zarr.core.buffer import Buffer, NDBuffer
+    from zarr.core.codec_pipeline import BatchedCodecPipeline, FusedCodecPipeline
     from zarr.core.indexing import SelectorTuple
 
 
@@ -90,12 +91,51 @@ def chunk_is_empty(chunk_array: NDBuffer, chunk_spec: ArraySpec) -> bool:
 
 
 @dataclass(slots=True)
+class _RowRuns:
+    """Disjoint, sorted runs of complete rows and offsets in the packed result."""
+
+    spans: list[tuple[int, int, int]]
+    size: int
+    # Keep private targets on the pipeline selected before any I/O.
+    pipeline: BatchedCodecPipeline | FusedCodecPipeline
+
+    def add(self, span: slice) -> None:
+        start, stop, offset = self.spans[-1]
+        if span.start > stop:
+            self.spans.append((span.start, span.stop, self.size))
+            self.size += span.stop - span.start
+        else:
+            self.spans[-1] = (start, span.stop, offset)
+            self.size += span.stop - stop
+
+    def scatter(
+        self, selected: NDBuffer | None, out: NDBuffer, dst: SelectorTuple, spec: ArraySpec
+    ) -> None:
+        """Intersect this chunk with the shared runs only when copying its values."""
+        slices = cast("tuple[slice, ...]", dst)
+        origin = self.spans[0][0]
+        lo, hi = origin + slices[0].start, origin + slices[0].stop
+        values = selected.as_ndarray_like() if selected is not None else None
+        i = bisect_right(self.spans, lo, key=lambda span: span[1])
+        while i < len(self.spans) and self.spans[i][0] < hi:
+            start, stop, offset = self.spans[i]
+            offset -= start
+            start, stop = max(start, lo), min(stop, hi)
+            dst_slice = (slice(offset + start, offset + stop), *slices[1:])
+            out[dst_slice] = (
+                fill_value_or_default(spec) if values is None else values[start - lo : stop - lo]
+            )
+            i += 1
+
+
+@dataclass(slots=True)
 class _ReadTargets:
     """Disjoint placements for one decode, revocable if a worker outlives its caller."""
 
-    placements: list[tuple[NDBuffer, SelectorTuple | None, SelectorTuple, tuple[int, ...]]] = field(
-        default_factory=list
-    )
+    placements: list[
+        tuple[NDBuffer, SelectorTuple | _RowRuns | None, SelectorTuple, tuple[int, ...]]
+    ] = field(default_factory=list)
+    rows: _RowRuns | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     copying: bool = False
@@ -136,6 +176,9 @@ def scatter_chunk(
             out_selection.copying = True
         try:
             for target, selection, destination, axes in placements:
+                if isinstance(selection, _RowRuns):
+                    selection.scatter(selected, target, destination, chunk_spec)
+                    continue
                 scatter_chunk(
                     selected if selection is None or selected is None else selected[selection],
                     target,
@@ -152,24 +195,6 @@ def scatter_chunk(
         return GetResult(status="missing" if selected is None else "present")
     if out is None:
         raise TypeError("A single placement requires an output buffer")
-    if isinstance(out_selection, _RowTargets):
-        spans = out_selection.runs.spans
-        lo, hi = out_selection.start, out_selection.stop
-        i = bisect_right(spans, lo, key=lambda span: span[1])
-        values = selected.as_ndarray_like() if selected is not None else None
-        while i < len(spans) and spans[i][0] < hi:
-            start, stop, offset = spans[i]
-            offset -= start
-            start = max(start, lo)
-            stop = min(stop, hi)
-            dst = (slice(offset + start, offset + stop), *out_selection.trailing)
-            out[dst] = (
-                fill_value_or_default(chunk_spec)
-                if values is None
-                else values[start - lo : stop - lo]
-            )
-            i += 1
-        return GetResult(status="missing" if selected is None else "present")
     if selected is None:
         out[out_selection] = fill_value_or_default(chunk_spec)
         return GetResult(status="missing")
