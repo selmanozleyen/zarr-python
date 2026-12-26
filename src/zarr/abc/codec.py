@@ -54,15 +54,17 @@ class ReadRequest(NamedTuple):
     drop_axes: tuple[int, ...] = ()
 
 
-@runtime_checkable
 class SupportsReadMany(Protocol):
     """Optional experimental capability for reading several selections of one array."""
 
-    async def read_many(self, requests: Sequence[ReadRequest]) -> tuple[tuple[GetResult, ...], ...]:
-        """Read into disjoint destinations, optionally sharing work across requests.
+    @abstractmethod
+    async def read_many(
+        self, requests: Sequence[ReadRequest]
+    ) -> tuple[tuple[GetResult, ...], ...] | None:
+        """Fill every disjoint output buffer, optionally sharing work across requests.
 
         Return one tuple per request, with one result per input chunk in order,
-        including repeated chunks.
+        including repeated chunks. Return None if chunk statuses are unavailable.
         """
         ...
 

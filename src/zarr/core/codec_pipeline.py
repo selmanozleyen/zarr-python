@@ -20,7 +20,6 @@ from zarr.abc.codec import (
     CodecPipeline,
     GetResult,
     ReadRequest,
-    SupportsReadMany,
 )
 from zarr.core.chunk_utils import (
     ChunkTransform,
@@ -35,7 +34,7 @@ from zarr.core.chunk_utils import (
 from zarr.core.common import concurrent_iter, concurrent_map
 from zarr.core.config import config
 from zarr.errors import ZarrUserWarning
-from zarr.registry import register_pipeline
+from zarr.registry import _supports_read_many, register_pipeline, register_read_many
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
@@ -411,6 +410,8 @@ async def _fetch_and_place(
     loop = asyncio.get_running_loop()
     limit = config.get("async.concurrency") or len(batch)
     fetch = asyncio.Semaphore(limit)
+    # The shared thread pool may have grown under a larger previous setting.
+    decode = asyncio.Semaphore(workers) if _pool_size > workers else None
 
     async def read_one(item: _ReadItem) -> GetResult:
         getter, spec, *_ = item
@@ -422,8 +423,11 @@ async def _fetch_and_place(
             # Give the next GET a chance to start before decoding inline.
             await asyncio.sleep(0)
             chunk = transform.decode_chunk(raw, spec)
-        else:
+        elif decode is None:
             chunk = await loop.run_in_executor(pool, transform.decode_chunk, raw, spec)
+        else:
+            async with decode:
+                chunk = await loop.run_in_executor(pool, transform.decode_chunk, raw, spec)
         return place(item, chunk)
 
     # Keep fetch slots available while other workers wait for the decoder.
@@ -469,11 +473,17 @@ async def _async_read_fallback(
             [(getter, spec) for getter, spec, *_ in batch], pipeline.sync_transform
         )
     else:
-        buffers = await concurrent_map(
-            [(getter, spec.prototype) for getter, spec, *_ in batch],
-            lambda getter, prototype: getter.get(prototype),
-            config.get("async.concurrency"),
-        )
+        limit = config.get("async.concurrency")
+        buffers: Sequence[Buffer | None]
+        if out is None and len(batch) > 1:
+            # Stop the rest of this group too if one GET fails.
+            buffers = await _map_reads(batch, lambda item: item[0].get(item[1].prototype), limit)
+        else:
+            buffers = await concurrent_map(
+                [(getter, spec.prototype) for getter, spec, *_ in batch],
+                lambda getter, prototype: getter.get(prototype),
+                limit,
+            )
         chunks = await pipeline.decode(
             [(raw, spec) for raw, (_, spec, *_) in zip(buffers, batch, strict=True)]
         )
@@ -781,51 +791,45 @@ class _SupportsRead(Protocol):
         /,
         *,
         drop_axes: tuple[int, ...],
-    ) -> tuple[GetResult, ...]: ...
+    ) -> tuple[GetResult, ...] | None: ...
 
 
 async def read_many(
     pipeline: _SupportsRead, requests: Sequence[ReadRequest]
-) -> tuple[tuple[GetResult, ...], ...]:
-    """Use optional pipeline batching or call read in order with its usual cancellation behavior."""
-    if isinstance(pipeline, SupportsReadMany):
+) -> tuple[tuple[GetResult, ...], ...] | None:
+    """Fill all outputs and return ordered statuses if the pipeline reports them."""
+    if _supports_read_many(pipeline):
         return await pipeline.read_many(requests)
-    return await _read_sequentially(pipeline, requests)
 
-
-async def _read_sequentially(
-    pipeline: _SupportsRead, requests: Sequence[ReadRequest]
-) -> tuple[tuple[GetResult, ...], ...]:
+    # Legacy pipelines can fill the buffer without reporting chunk statuses.
     results = []
     for batch, out, drop_axes in requests:
-        results.append(await pipeline.read(batch, out, drop_axes=drop_axes))
-    return tuple(results)
+        statuses = await pipeline.read(batch, out, drop_axes=drop_axes)
+        if statuses is not None:
+            results.append(statuses)
+    return tuple(results) if len(results) == len(requests) else None
 
 
-class _BuiltinPipeline(CodecPipeline):
-    """Use the same scheduler and decoders for single and multi-output reads."""
+async def _read_many(
+    pipeline: BatchedCodecPipeline | FusedCodecPipeline, requests: Sequence[ReadRequest]
+) -> tuple[tuple[GetResult, ...], ...]:
+    batch, order, single_store = _plan_reads(requests, partial=pipeline.supports_partial_decode)
+    if not batch:
+        return tuple(() for _ in requests)
 
-    async def read_many(self, requests: Sequence[ReadRequest]) -> tuple[tuple[GetResult, ...], ...]:
-        # A subclass may customize read, read_batch or read_sync.
-        if type(self) is not BatchedCodecPipeline and type(self) is not FusedCodecPipeline:
-            return await _read_sequentially(self, requests)
-        batch, order, single_store = _plan_reads(requests, partial=self.supports_partial_decode)
-        if not batch:
-            return tuple(() for _ in requests)
-
-        try:
-            if isinstance(self, FusedCodecPipeline) and not single_store:
-                results = await self._read_mixed(batch)
-            else:
-                results = await self._execute_read(batch, None)
-        except BaseException:
-            await _revoke_placements(batch)
-            raise
-        return tuple(tuple(results[i].copy() for i in positions) for positions in order)
+    try:
+        if isinstance(pipeline, FusedCodecPipeline) and not single_store:
+            results = await pipeline._read_mixed(batch)
+        else:
+            results = await pipeline._execute_read(batch, None)
+    except BaseException:
+        await _revoke_placements(batch)
+        raise
+    return tuple(tuple(results[i].copy() for i in positions) for positions in order)
 
 
 @dataclass(frozen=True)
-class BatchedCodecPipeline(_BuiltinPipeline):
+class BatchedCodecPipeline(CodecPipeline):
     """Default codec pipeline.
 
     This batched codec pipeline divides the chunk batches into batches of a configurable
@@ -1024,9 +1028,25 @@ class BatchedCodecPipeline(_BuiltinPipeline):
     ) -> tuple[GetResult, ...]:
         if self.supports_partial_decode:
             batch = list(batch_info)
-            chunks = await self.decode_partial_batch(
-                [(getter, selection, spec) for getter, spec, selection, *_ in batch]
-            )
+            codec = self.array_bytes_codec
+            chunks: Iterable[NDBuffer | None]
+            if (
+                out is None
+                and len(batch) > 1
+                and type(self) is BatchedCodecPipeline
+                and isinstance(codec, ArrayBytesCodecPartialDecodeMixin)
+                and getattr(codec.decode_partial, "__func__", None)
+                is ArrayBytesCodecPartialDecodeMixin.decode_partial
+            ):
+                chunks = await _map_reads(
+                    batch,
+                    lambda item: codec._decode_partial_single(item[0], item[2], item[1]),
+                    config.get("async.concurrency"),
+                )
+            else:
+                chunks = await self.decode_partial_batch(
+                    [(getter, selection, spec) for getter, spec, selection, *_ in batch]
+                )
             return _scatter_partial(chunks, batch, out, drop_axes)
         return await _async_read_fallback(self, list(batch_info), out, drop_axes)
 
@@ -1073,6 +1093,9 @@ class BatchedCodecPipeline(_BuiltinPipeline):
         for single_batch_info in batched(chunk_arrays_and_specs, self.batch_size):
             output.extend(await self.encode_batch(single_batch_info))
         return output
+
+    async def read_many(self, requests: Sequence[ReadRequest]) -> tuple[tuple[GetResult, ...], ...]:
+        return await _read_many(self, requests)
 
     async def read(
         self,
@@ -1210,10 +1233,11 @@ def codecs_from_list_unchecked(
 
 
 register_pipeline(BatchedCodecPipeline)
+register_read_many(BatchedCodecPipeline)
 
 
 @dataclass(frozen=True)
-class FusedCodecPipeline(_BuiltinPipeline):
+class FusedCodecPipeline(CodecPipeline):
     """Codec pipeline that runs codec compute synchronously, in bulk.
 
     This is an opt-in alternative to `BatchedCodecPipeline`. The win is NOT
@@ -1565,6 +1589,9 @@ class FusedCodecPipeline(_BuiltinPipeline):
 
     # -- async read/write --
 
+    async def read_many(self, requests: Sequence[ReadRequest]) -> tuple[tuple[GetResult, ...], ...]:
+        return await _read_many(self, requests)
+
     async def read(
         self,
         batch_info: Iterable[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]],
@@ -1670,3 +1697,4 @@ class FusedCodecPipeline(_BuiltinPipeline):
 
 
 register_pipeline(FusedCodecPipeline)
+register_read_many(FusedCodecPipeline)
