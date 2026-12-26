@@ -866,6 +866,72 @@ async def test_read_many_no_late_writes(
         np.testing.assert_array_equal(req.out.as_numpy_array(), [-1])
 
 
+@pytest.mark.parametrize("async_start", [0, 1])
+@pytest.mark.parametrize("entry", ["single", "many"])
+async def test_fused_read_many_mixed_getters(
+    entry: str, async_start: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """StorePath capabilities depend on the store, even inside one request."""
+    with zarr_config.set({"codec_pipeline.path": pipeline_paths[1]}):
+        a = zarr.create_array({}, data=np.arange(1, 5), chunks=(1,), compressors=None)
+        b = zarr.create_array({}, data=np.arange(11, 15), chunks=(1,), compressors=None)
+        monkeypatch.setattr(b.store, "_supports_sync_io", False, raising=False)
+
+        def unexpected(*args: Any, **kwargs: Any) -> Never:
+            pytest.fail("getter used the wrong I/O mode")
+
+        monkeypatch.setattr(a.store, "get", unexpected)
+        monkeypatch.setattr(b.store, "get_sync", unexpected)
+        pipeline = a.async_array.codec_pipeline
+        keys = [slice(0, 2), slice(2, 4)] if entry == "many" else [slice(None)]
+        requests = _requests(a, keys)
+        for i, other in enumerate(_requests(b, keys)):
+            batch = list(requests[i].batch_info)
+            batch[async_start::2] = other.batch_info[async_start::2]
+            requests[i] = requests[i]._replace(batch_info=batch)
+
+        results = await pipeline.read_many(requests)
+        assert results == tuple(({"status": "present"},) * len(r.batch_info) for r in requests)
+        expected = np.arange(1, 5)
+        expected[async_start::2] += 10
+        np.testing.assert_array_equal(
+            np.concatenate([r.out.as_numpy_array() for r in requests]), expected
+        )
+
+
+async def test_fused_read_many_rechecks_mode_between_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store can change mode while the preceding group is running."""
+    with zarr_config.set({"codec_pipeline.path": pipeline_paths[1], "async.concurrency": 2}):
+        a, b, c = [
+            zarr.create_array({}, data=np.arange(1, 5), chunks=(1,), compressors=None)
+            for _ in range(3)
+        ]
+        monkeypatch.setattr(b.store, "_supports_sync_io", False, raising=False)
+        monkeypatch.setattr(c.store, "_supports_sync_io", False, raising=False)
+        assert isinstance(a.store, MemoryStore)
+        first, last = a.store.get_sync, c.store.get
+        both = asyncio.Barrier(2)
+
+        def switch(*args: Any, **kwargs: Any) -> Any:
+            monkeypatch.setattr(b.store, "_supports_sync_io", True)
+            return first(*args, **kwargs)
+
+        async def overlap(*args: Any, **kwargs: Any) -> Any:
+            await asyncio.wait_for(both.wait(), 5)
+            return await last(*args, **kwargs)
+
+        monkeypatch.setattr(a.store, "get_sync", switch)
+        monkeypatch.setattr(c.store, "get_sync", lambda *a, **kw: pytest.fail("async-only store"))
+        monkeypatch.setattr(c.store, "get", overlap)
+        requests = [_requests(v, [slice(i, i + 1)])[0] for i, v in enumerate((a, b, c, c))]
+        await a.async_array.codec_pipeline.read_many(requests)
+        np.testing.assert_array_equal(
+            np.concatenate([r.out.as_numpy_array() for r in requests]), np.arange(1, 5)
+        )
+
+
 async def test_pipeline_private_name_collision(pipeline_class: str) -> None:
     from zarr.core.codec_pipeline import BatchedCodecPipeline, FusedCodecPipeline
 
