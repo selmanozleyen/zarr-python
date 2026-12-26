@@ -97,11 +97,18 @@ On many-core nodes a pool sized to `cpu_count` can oversubscribe workloads that 
 of one array into independent output buffers. Each `ReadRequest` holds the same
 chunk batch, output buffer and dropped axes as a call to `read`.
 
-Pipelines can implement `read_many(requests)` to share work across selections.
-This experimental capability is described by `zarr.abc.codec.SupportsReadMany`.
-No inheritance is required. Return one tuple of chunk statuses per request in
-the original order. If the method is absent, Zarr calls `read` once per request
-in sequence.
+To share work across requests, implement `read_many(requests)` as described by
+`zarr.abc.codec.SupportsReadMany` and explicitly opt in with
+`zarr.registry.register_read_many(MyPipeline)`. Registration applies to that
+exact class. A subclass must define its own method and register separately
+to avoid bypassing its custom `read` behavior. No inheritance is required.
+For unregistered pipelines Zarr calls `read` once per request in order, even
+if the pipeline has an unrelated method named `read_many`.
+
+Always fill each request's `out` buffer. Return one tuple of chunk statuses
+per request in the original order, or `None` if statuses are unavailable.
+The sequential fallback returns `None` if any call omits statuses.
+Checking for missing chunks with `read_missing_chunks=False` requires statuses.
 
 Output regions must be disjoint. The built-in pipelines place data as reads
 finish. If a read fails or is cancelled, some output regions may already be
@@ -440,6 +447,7 @@ np.testing.assert_array_equal(left, [2, 3, 4])
 np.testing.assert_array_equal(right, [7, 8, 9])
 ```
 
-For multiple nonempty views of the same array, gather calls the pipeline's
-`read_many` once if available. Otherwise it calls `read` for each view in order.
+For multiple nonempty views of the same array, gather calls `read_many` once
+when the pipeline class has registered for batching. Otherwise it calls `read`
+for each view in order.
 Gather processes one array at a time, so each pipeline controls its own worker count.

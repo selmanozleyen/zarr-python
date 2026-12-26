@@ -1517,7 +1517,7 @@ class AsyncArray[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         ]
         results = await read_many(self.codec_pipeline, requests)
         if not self.config.read_missing_chunks:
-            for batch, statuses in zip(chunks, results, strict=True):
+            for batch, statuses in zip(chunks, _require_statuses(results), strict=True):
                 _check_missing(self.store_path, self.metadata, batch, statuses)
 
     async def getitem(
@@ -5779,6 +5779,14 @@ def _read_request(
     )
 
 
+def _require_statuses[T](results: T | None) -> T:
+    if results is None:
+        raise NotImplementedError(
+            "read_missing_chunks=False requires a codec pipeline that reports chunk statuses."
+        )
+    return results
+
+
 def _check_missing(
     store_path: StorePath,
     metadata: ArrayMetadata,
@@ -5885,7 +5893,7 @@ async def _get_selection(
             request.batch_info, request.out, drop_axes=request.drop_axes
         )
         if not config.read_missing_chunks:
-            _check_missing(store_path, metadata, chunks, results)
+            _check_missing(store_path, metadata, chunks, _require_statuses(results))
     if isinstance(indexer, BasicIndexer) and indexer.shape == ():
         return out_buffer.as_scalar()
     return out_buffer.as_ndarray_like()
