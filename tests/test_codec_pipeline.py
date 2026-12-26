@@ -7,6 +7,7 @@ import pytest
 
 pytest.importorskip("hypothesis")
 
+
 import hypothesis.strategies as st
 from hypothesis import given
 
@@ -20,7 +21,7 @@ from zarr.core.indexing import BasicIndexer
 from zarr.storage import MemoryStore
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Iterator
 
     from zarr.abc.codec import Codec
 
@@ -44,6 +45,64 @@ def pipeline_class(request: pytest.FixtureRequest) -> Generator[str]:
     path = request.param
     with zarr_config.set({"codec_pipeline.path": path}):
         yield path
+
+
+@pytest.mark.parametrize("stage", ["bytes", "array", "filter", "list_subclass"])
+def test_batched_decode_reused_buffer(stage: str) -> None:
+    """A streaming decoder can overwrite its result on the next iteration."""
+
+    class ScratchCodec(BytesCodec):
+        async def decode(self, chunks_and_specs: Any) -> Any:
+            chunks = await super().decode(chunks_and_specs)
+
+            def reuse() -> Generator[Any, None, None]:
+                scratch = default_buffer_prototype().nd_buffer.empty(
+                    shape=(2,), dtype=np.dtype("i4"), order="C"
+                )
+                for chunk in chunks:
+                    if chunk is None:
+                        yield None
+                    else:
+                        scratch[:] = chunk
+                        yield scratch
+
+            if stage == "list_subclass":
+
+                class StreamingList(list[Any]):
+                    def __iter__(self) -> Iterator[Any]:
+                        return reuse()
+
+                return StreamingList(chunks)
+            return reuse()
+
+    class ScratchGzip(GzipCodec):
+        async def decode(self, chunks_and_specs: Any) -> Any:
+            chunks = await super().decode(chunks_and_specs)
+
+            def reuse() -> Generator[Any, None, None]:
+                scratch = default_buffer_prototype().buffer.from_array_like(np.empty(8, dtype="u1"))
+                for chunk in chunks:
+                    if chunk is None:
+                        yield None
+                    else:
+                        scratch[:] = chunk.as_array_like()
+                        yield scratch
+
+            return reuse()
+
+    with zarr_config.set(
+        {"codec_pipeline.path": pipeline_paths[0], "codec_pipeline.batch_size": 3}
+    ):
+        data = np.array([1, 2, 0, 0, 3, 4], dtype="i4")
+        a = zarr.create_array(
+            {},
+            data=data,
+            chunks=(2,),
+            serializer=BytesCodec() if stage == "bytes" else ScratchCodec(),
+            compressors=[ScratchGzip() if stage == "bytes" else GzipCodec()],
+            filters=[TransposeCodec(order=(0,))] if stage == "filter" else [],
+        )
+        np.testing.assert_array_equal(a[:], data)
 
 
 # ---------------------------------------------------------------------------
