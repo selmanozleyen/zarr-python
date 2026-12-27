@@ -141,10 +141,11 @@ async def test_repeated_cancellation_does_not_interrupt_getter_cleanup() -> None
 
 
 async def test_read_during_cancellation_cleanup() -> None:
-    from zarr.core.common import _map_reads, _read_checkpoint
+    from zarr.core.common import _check_read_cancelled, _map_reads
 
     async def read(i: int) -> int:
-        await _read_checkpoint()
+        await asyncio.sleep(0)
+        _check_read_cancelled()
         return i
 
     task = asyncio.current_task()
@@ -173,3 +174,27 @@ async def test_recovered_task_group_failure_is_not_cancellation() -> None:
         return i
 
     assert await _map_reads(range(4), read, 2) == (0, 1, 2, 3)
+
+
+@pytest.mark.parametrize("batch_size", [1, 4])
+async def test_partial_limit_is_scoped_to_one_read(batch_size: int) -> None:
+    from unittest.mock import patch
+
+    data = np.arange(32)
+    with zarr.config.set(
+        {
+            "codec_pipeline.path": "zarr.core.codec_pipeline.BatchedCodecPipeline",
+            "codec_pipeline.batch_size": batch_size,
+        }
+    ):
+        a = zarr.create_array({}, data=data, chunks=(2,), compressors=None).async_array
+    for limit in (None, 2):
+        with (
+            zarr.config.set({"async.concurrency": limit}),
+            patch.object(zarr.config, "get", wraps=zarr.config.get) as get,
+        ):
+            result = await a.getitem(slice(None))
+            assert sum(call.args == ("async.concurrency",) for call in get.call_args_list) == 1
+        np.testing.assert_array_equal(result, data)
+    with zarr.config.set({"async.concurrency": 0}), pytest.raises(ValueError, match="limit"):
+        await a.getitem(slice(None))
