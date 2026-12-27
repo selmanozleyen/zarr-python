@@ -29,7 +29,13 @@ from zarr.core.chunk_utils import (
     merge_and_encode_chunk,
     scatter_chunk,
 )
-from zarr.core.common import concurrent_iter, concurrent_map
+from zarr.core.common import (
+    _read_limit,
+    _read_owner,
+    _set_read_owner,
+    concurrent_iter,
+    concurrent_map,
+)
 from zarr.core.config import config
 from zarr.errors import ZarrUserWarning
 from zarr.registry import register_pipeline
@@ -849,14 +855,19 @@ class BatchedCodecPipeline(CodecPipeline):
         out: NDBuffer,
         drop_axes: tuple[int, ...] = (),
     ) -> tuple[GetResult, ...]:
-        batch_results = await concurrent_map(
-            [
-                (single_batch_info, out, drop_axes)
-                for single_batch_info in batched(batch_info, self.batch_size)
-            ],
-            self.read_batch,
-            config.get("async.concurrency"),
-        )
+        limit = _read_limit()
+        token = _set_read_owner(limit)
+        try:
+            batch_results = await concurrent_map(
+                [
+                    (single_batch_info, out, drop_axes)
+                    for single_batch_info in batched(batch_info, self.batch_size)
+                ],
+                self.read_batch,
+                limit,
+            )
+        finally:
+            _read_owner.reset(token)
         results: list[GetResult] = []
         for batch in batch_results:
             results.extend(batch)
