@@ -9,7 +9,13 @@ from typing_extensions import ReadOnly, TypedDict
 
 from zarr.abc.metadata import Metadata
 from zarr.core.buffer import Buffer, NDBuffer
-from zarr.core.common import NamedConfig, concurrent_map
+from zarr.core.common import (
+    NamedConfig,
+    _check_read_cancelled,
+    _map_reads,
+    _partial_read_limit,
+    concurrent_map,
+)
 from zarr.core.config import config
 
 if TYPE_CHECKING:
@@ -270,14 +276,16 @@ class ArrayBytesCodecPartialDecodeMixin:
         Iterable[NDBuffer | None]
         """
         batch = list(batch_info)
+        limit = _partial_read_limit()
         if len(batch) == 1:
             # Keep a cancellation point even when the store completes inline.
             await asyncio.sleep(0)
+            _check_read_cancelled()
             return [await self._decode_partial_single(*batch[0])]
-        return await concurrent_map(
+        return await _map_reads(
             batch,
-            self._decode_partial_single,
-            config.get("async.concurrency"),
+            lambda item: self._decode_partial_single(*item),
+            limit,
         )
 
 

@@ -4,6 +4,7 @@ import asyncio
 import math
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar, Token
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -143,6 +144,107 @@ async def concurrent_map[T: tuple[Any, ...], V](
     limit: int | None = None,
 ) -> list[V]:
     return await asyncio.gather(*concurrent_iter(items, func, limit))
+
+
+def _read_limit() -> int | None:
+    limit: int | None = zarr_config.get("async.concurrency")
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit}")
+    return limit
+
+
+type _ReadOwner = tuple[asyncio.Task[Any], int, int | None]
+_read_owner: ContextVar[_ReadOwner | None] = ContextVar("_read_owner", default=None)
+
+
+def _set_read_owner(limit: int | None) -> Token[_ReadOwner | None]:
+    """Child tasks inherit the validated limit and initial cancellation count."""
+    owner = asyncio.current_task()
+    return _read_owner.set((owner, owner.cancelling(), limit) if owner is not None else None)
+
+
+def _partial_read_limit() -> int | None:
+    """Standalone decoders have no enclosing pipeline to validate the limit."""
+    context = _read_owner.get()
+    return _read_limit() if context is None else context[2]
+
+
+def _check_read_cancelled() -> None:
+    context = _read_owner.get()
+    if context is not None:
+        owner, initial, _ = context
+        if owner.cancelling() > initial:
+            raise asyncio.CancelledError
+
+
+async def _finish_reads(tasks: Sequence[asyncio.Future[None]]) -> None:
+    """Let cancelled workers or active output copies finish despite further cancellation."""
+    cleanup = asyncio.gather(*tasks, return_exceptions=True)
+    cancelled = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled
+
+
+async def _map_reads[T, R](
+    items: Sequence[T], read: Callable[[T], Awaitable[R]], limit: int | None
+) -> tuple[R, ...]:
+    """Bound active reads and keep results in input order."""
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit}")
+    if not items:
+        return ()
+    pending = enumerate(items)
+    completed: list[R | None] = [None] * len(items)
+    tasks: list[asyncio.Task[None]] = []
+    failure: BaseException | None = None
+
+    def stop(exc: BaseException) -> None:
+        nonlocal failure
+        if failure is None:
+            failure = exc
+            current = asyncio.current_task()
+            for task in tasks:
+                if task is not current and not task.cancelling():
+                    task.cancel()
+
+    async def worker() -> None:
+        current = asyncio.current_task()
+        try:
+            for i, item in pending:
+                if failure is not None:
+                    return
+                completed[i] = await read(item)
+                # A getter can cancel itself and return without suspending.
+                # A handled TaskGroup error can also leave a nonzero count.
+                if current is not None and current.cancelling():
+                    await asyncio.sleep(0)
+        except BaseException as exc:  # noqa: BLE001 - re-raised after all peers finish
+            stop(exc)
+
+    owner_token = _set_read_owner(limit)
+    try:
+        for _ in range(min(limit or len(items), len(items))):
+            task = asyncio.create_task(worker())
+            tasks.append(task)
+            if task.done():  # An eager task factory exhausted the input or failed.
+                break
+        # Only stop() cancels the workers. Repeated caller cancellation must
+        # not interrupt a getter that is already cleaning up.
+        await asyncio.wait(tasks)
+    except BaseException as exc:
+        stop(exc)
+        await _finish_reads(tasks)
+        raise
+    finally:
+        _read_owner.reset(owner_token)
+    if failure is not None:
+        raise failure
+    return cast("tuple[R, ...]", tuple(completed))
 
 
 async def concurrent_foreach[T: tuple[Any, ...]](
