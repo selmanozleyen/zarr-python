@@ -7,7 +7,7 @@ import math
 import operator
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -159,17 +159,28 @@ def _read_limit() -> int | None:
     return limit
 
 
-_read_owner: ContextVar[tuple[asyncio.Task[Any], int] | None] = ContextVar(
-    "_read_owner", default=None
-)
+type _ReadOwner = tuple[asyncio.Task[Any], int, int | None]
+_read_owner: ContextVar[_ReadOwner | None] = ContextVar("_read_owner", default=None)
 
 
-async def _read_checkpoint() -> None:
-    """Let a pending cancellation run before starting more inline work."""
-    await asyncio.sleep(0)
-    owner = _read_owner.get()
-    if owner is not None and owner[0].cancelling() > owner[1]:
-        raise asyncio.CancelledError
+def _set_read_owner(limit: int | None) -> Token[_ReadOwner | None]:
+    """Child tasks inherit the validated limit and initial cancellation count."""
+    owner = asyncio.current_task()
+    return _read_owner.set((owner, owner.cancelling(), limit) if owner is not None else None)
+
+
+def _partial_read_limit() -> int | None:
+    """Standalone decoders have no enclosing pipeline to validate the limit."""
+    context = _read_owner.get()
+    return _read_limit() if context is None else context[2]
+
+
+def _check_read_cancelled() -> None:
+    context = _read_owner.get()
+    if context is not None:
+        owner, initial, _ = context
+        if owner.cancelling() > initial:
+            raise asyncio.CancelledError
 
 
 async def _finish_reads(tasks: Sequence[asyncio.Future[None]]) -> None:
@@ -221,9 +232,7 @@ async def _map_reads[T, R](
         except BaseException as exc:  # noqa: BLE001 - re-raised after all peers finish
             stop(exc)
 
-    # A caller may have already handled an earlier cancellation.
-    owner = asyncio.current_task()
-    owner_token = _read_owner.set((owner, owner.cancelling()) if owner is not None else None)
+    owner_token = _set_read_owner(limit)
     try:
         for _ in range(min(limit or len(items), len(items))):
             task = asyncio.create_task(worker())
