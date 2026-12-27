@@ -33,10 +33,13 @@ from zarr.core.chunk_utils import (
     scatter_chunk,
 )
 from zarr.core.common import (
+    _check_read_cancelled,
     _finish_reads,
     _map_reads,
-    _read_checkpoint,
+    _partial_read_limit,
     _read_limit,
+    _read_owner,
+    _set_read_owner,
     concurrent_iter,
     concurrent_map,
 )
@@ -399,12 +402,14 @@ async def _fetch_and_place(
             # An inline miss skips the decoder's suspension point. Yield before
             # the first fill, then once per window of outstanding reads.
             if missing == 0:
-                await _read_checkpoint()
+                await asyncio.sleep(0)
+                _check_read_cancelled()
             missing = (missing + 1) % (limit + workers)
             return place(item, None)
         if pool is None:
             # Give the next GET a chance to start before decoding inline.
-            await _read_checkpoint()
+            await asyncio.sleep(0)
+            _check_read_cancelled()
             chunk = transform.decode_chunk(raw, spec)
         elif decode is None:
             chunk = await loop.run_in_executor(pool, transform.decode_chunk, raw, spec)
@@ -434,9 +439,10 @@ async def _decode_grouped_partial(
         return await codec._decode_partial_single(getter, selection, spec)
 
     if len(batch) == 1:
-        await _read_checkpoint()
+        await asyncio.sleep(0)
+        _check_read_cancelled()
         return [await decode(batch[0])]
-    return await _map_reads(batch, decode, config.get("async.concurrency"))
+    return await _map_reads(batch, decode, _partial_read_limit())
 
 
 def _scatter_partial(
@@ -1176,7 +1182,7 @@ class BatchedCodecPipeline(CodecPipeline):
         out: NDBuffer | None,
         drop_axes: tuple[int, ...] = (),
     ) -> tuple[GetResult, ...]:
-        limit = config.get("async.concurrency")
+        limit = _read_limit()
         if out is None:
 
             async def read_group(group: tuple[_ReadItem, ...]) -> tuple[GetResult, ...]:
@@ -1186,11 +1192,15 @@ class BatchedCodecPipeline(CodecPipeline):
             batches = await _map_reads(groups, read_group, limit, grouped=self.batch_size > 1)
             return tuple(chain.from_iterable(batches))
 
-        batch_results = await concurrent_map(
-            [(group, out, drop_axes) for group in batched(batch_info, self.batch_size)],
-            self.read_batch,
-            limit,
-        )
+        token = _set_read_owner(limit)
+        try:
+            batch_results = await concurrent_map(
+                [(group, out, drop_axes) for group in batched(batch_info, self.batch_size)],
+                self.read_batch,
+                limit,
+            )
+        finally:
+            _read_owner.reset(token)
         return tuple(chain.from_iterable(batch_results))
 
     async def write(
