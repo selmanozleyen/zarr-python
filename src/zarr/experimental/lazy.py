@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from zarr_indexing import IndexTransform
     from zarr_indexing.boundary import SelectionMode
 
+    from zarr.core.buffer import BufferPrototype, NDBuffer
     from zarr.core.indexing import Indexer
 
 
@@ -189,18 +190,29 @@ class _View:
         if self._source.shape != self._source_shape:
             raise ValueError("Source array was resized. Create a new lazy view.")
 
+    def _prepare(
+        self, prototype: BufferPrototype
+    ) -> tuple[Indexer, list[int], list[int], NDBuffer]:
+        indexer, axes, reverse = self._indexer()
+        # Keep the buffer even for a scalar so NumPy retains its exact dtype.
+        out = prototype.nd_buffer.empty(
+            shape=indexer.shape, dtype=self.dtype, order=self._source.order
+        )
+        return indexer, axes, reverse, out
+
     async def _read(self) -> npt.NDArray[Any]:
         self._check_shape()
         if not self.size:
             return np.empty(self.shape, dtype=self.dtype)
-        indexer, axes, reverse = self._indexer()
-        # Keep the buffer even for a scalar so NumPy retains its exact dtype.
         prototype = default_buffer_prototype()
-        out = prototype.nd_buffer.empty(
-            shape=indexer.shape, dtype=self.dtype, order=self._source.order
-        )
+        indexer, axes, reverse, out = self._prepare(prototype)
         await self._source._get_selection(indexer, prototype=prototype, out=out)
+        return self._result(indexer, axes, reverse, out)
 
+    def _result(
+        self, indexer: Indexer, axes: list[int], reverse: list[int], out: NDBuffer
+    ) -> npt.NDArray[Any]:
+        """Restore the view's axes after the native read."""
         values = out.as_numpy_array()
         if axes != sorted(axes):
             values = values.transpose(np.argsort(axes))
