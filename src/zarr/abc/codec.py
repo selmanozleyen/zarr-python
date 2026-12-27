@@ -14,6 +14,7 @@ from zarr.core.common import (
     _check_read_cancelled,
     _map_reads,
     _partial_read_limit,
+    _read_pauses,
     concurrent_map,
 )
 from zarr.core.config import config
@@ -236,6 +237,11 @@ class BaseCodec[CI: CodecInput, CO: CodecOutput](Metadata):
             A streaming decoder may reuse a result buffer when the iterator
             advances. Consumers retaining streamed results must copy them first.
         """
+        if _read_pauses.get() is not None:
+            decode = _noop_for_none(self._decode_single)
+            return await _map_reads(
+                list(chunks_and_specs), lambda item: decode(*item), config.get("async.concurrency")
+            )
         return await _batching_helper(self._decode_single, chunks_and_specs)
 
     async def _encode_single(self, chunk_data: CI, chunk_spec: ArraySpec) -> CO | None:
